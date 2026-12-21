@@ -11,7 +11,7 @@ import {
   smoothstep,
 } from '../core/springs.js';
 import { solveTwoBoneIK } from './ik.js';
-import { GAIT_CONFIG, RIG_CONFIG } from './rigConfig.js';
+import { GAIT_CONFIG, LOCOMOTION_CONFIG, RIG_CONFIG } from './rigConfig.js';
 
 const _hipWorld = new THREE.Vector3();
 const _targetWorld = new THREE.Vector3();
@@ -116,10 +116,23 @@ export class GaitAnimator {
     this.rightFoot = createFootState(-1, -RIG_CONFIG.hipHalfWidth);
 
     this.gaitPhase = 0;
+    this.playbackTimeScale = 1.0;
     this.idleTime = 0;
     this.lastSteppedSide = -1;
     this.stepCooldown = 0;
     this.onDustEvent = null;
+
+    // Cross-fade snapshot state so parkour & mode transitions never pop for 1 frame
+    this._lastMode = 'idle';
+    this._fadeTime = 1.0;
+    this._fadeDuration = 0.13;
+    this._snapHipPos = new THREE.Vector3();
+    this._snapQuats = {};
+    this._snapPos = {};
+    for (const name of Object.keys(this.rig.bones)) {
+      this._snapQuats[name] = new THREE.Quaternion();
+      this._snapPos[name] = new THREE.Vector3();
+    }
 
     this.airBlendSpring = new SpringScalar(0);
     this.landDipSpring = new SpringScalar(0);
@@ -237,11 +250,25 @@ export class GaitAnimator {
 
   _getCurrentGaitParams(loco) {
     const g = GAIT_CONFIG;
+    const l = LOCOMOTION_CONFIG;
     const wW = loco.walkWeight;
     const wR = loco.runWeight;
     const wS = loco.sprintWeight;
     const wI = loco.idleWeight;
     const sum = wI + wW + wR + wS || 1;
+
+    const baseCadence =
+      loco.speed < 0.08
+        ? 0
+        : lerp(
+            lerp(g.walkCadence * 0.72, g.walkCadence, smoothstep(0.2, l.walkSpeed, loco.speed)),
+            lerp(g.runCadence, g.sprintCadence, smoothstep(l.runSpeed, l.sprintSpeed, loco.speed)),
+            smoothstep(l.walkSpeed, l.runSpeed, loco.speed)
+          );
+
+    // Velocity-scaled animation playback rate (matches actual ground speed so slow jogs and fast sprints stay locked)
+    const refSpeed = Math.max(0.25, wW * l.walkSpeed + wR * l.runSpeed + wS * l.sprintSpeed + wI * l.walkSpeed);
+    this.playbackTimeScale = loco.speed < 0.08 ? 1.0 : clamp(loco.speed / refSpeed, 0.72, 1.38);
 
     return {
       stanceHalfWidth:
@@ -250,14 +277,7 @@ export class GaitAnimator {
           wR * g.stanceHalfWidthRun +
           wS * g.stanceHalfWidthSprint) /
         sum,
-      cadence:
-        loco.speed < 0.08
-          ? 0
-          : lerp(
-              lerp(g.walkCadence * 0.72, g.walkCadence, smoothstep(0.25, 2.35, loco.speed)),
-              lerp(g.runCadence, g.sprintCadence, smoothstep(5.85, 8.55, loco.speed)),
-              smoothstep(2.35, 5.85, loco.speed)
-            ),
+      cadence: baseCadence * lerp(1.0, this.playbackTimeScale, 0.35),
       duty: (wI * 0.85 + wW * g.walkDuty + wR * g.runDuty + wS * g.sprintDuty) / sum,
       stepHeight: (wI * 0.065 + wW * g.walkStepHeight + wR * g.runStepHeight + wS * g.sprintStepHeight) / sum,
     };
@@ -313,10 +333,11 @@ export class GaitAnimator {
     return { x, y: info.height, z, yaw };
   }
 
-  _startStep(foot, target, duration, peakHeight) {
+  _startStep(foot, target, duration, peakHeight, leadAheadTime = 0) {
     foot.swinging = true;
     foot.swingTime = 0;
-    foot.swingDuration = clamp(duration, 0.135, 0.34);
+    foot.swingDuration = clamp(duration, 0.135, 0.46);
+    foot.leadAheadTime = leadAheadTime;
     foot.startX = foot.worldX;
     foot.startZ = foot.worldZ;
     foot.startY = foot.surfaceY;
@@ -330,17 +351,19 @@ export class GaitAnimator {
     this.lastSteppedSide = foot.side;
   }
 
-  _updateFootSwing(foot, dt, loco, level, stanceHalfWidth, swingDur) {
+  _updateFootSwing(foot, dt, loco, level, stanceHalfWidth) {
     foot.swingTime += dt;
     const rawT = clamp(foot.swingTime / foot.swingDuration, 0, 1);
 
-    if (rawT < 0.72) {
-      const remaining = (1 - rawT) * swingDur * 0.46;
-      const ideal = this._computeIdealFootWorld(loco, level, foot.side, stanceHalfWidth, remaining);
-      const steerRate = lerp(14.0, 3.0, rawT / 0.72);
+    // Predict where the hip will be at touchdown + desired forward lead (never pull the target behind the hip!)
+    if (rawT < 0.88) {
+      const remainingToLand = Math.max(0, (1 - rawT) * foot.swingDuration);
+      const predictedLookAhead = remainingToLand + (foot.leadAheadTime || 0);
+      const ideal = this._computeIdealFootWorld(loco, level, foot.side, stanceHalfWidth, predictedLookAhead);
+      const steerRate = lerp(18.0, 8.0, rawT / 0.88);
       foot.targetX = expDamp(foot.targetX, ideal.x, steerRate, dt);
       foot.targetZ = expDamp(foot.targetZ, ideal.z, steerRate, dt);
-      foot.targetY = expDamp(foot.targetY, ideal.y, 16, dt);
+      foot.targetY = expDamp(foot.targetY, ideal.y, 18, dt);
       foot.targetYaw = expDampAngle(foot.targetYaw, ideal.yaw, steerRate, dt);
     }
 
@@ -439,37 +462,57 @@ export class GaitAnimator {
 
   _updateSteppingLogic(dt, loco, level, params) {
     const { stanceHalfWidth, cadence, duty, stepHeight } = params;
-    const isRunning = smoothstep(2.0, 4.8, loco.speed);
-    const stepPeriod = cadence > 0.1 ? 1 / cadence : 0.38;
-    const swingDuration = clamp(stepPeriod * (1 - duty * 0.56), 0.145, 0.32);
-    const lookAheadTime = swingDuration * lerp(0.54, 0.44, isRunning);
+    const isRunning = smoothstep(LOCOMOTION_CONFIG.walkSpeed, LOCOMOTION_CONFIG.runSpeed, loco.speed);
+    const isSprinting = smoothstep(LOCOMOTION_CONFIG.runSpeed, LOCOMOTION_CONFIG.sprintSpeed, loco.speed);
+    const stepPeriod = cadence > 0.1 ? 1 / cadence : 0.42;
+    // Biomechanical duty factor is the fraction of a FULL 2-step gait cycle (L->L) a foot stays planted
+    const cyclePeriod = stepPeriod * 2;
+    const stanceDuration = clamp(cyclePeriod * duty, 0.135, 0.56);
+    const swingDuration = clamp(cyclePeriod * (1 - duty), 0.16, lerp(0.42, 0.34, isSprinting));
+
+    // Reach-safe half-span from hip (matches real human knee/hip geometry so stance never over-extends)
+    const maxReachSpan = lerp(0.36, 0.48, isRunning);
+    const idealHalfSpan = clamp(loco.speed * stanceDuration * 0.50, 0.09, maxReachSpan);
+    const leadAheadTime = loco.speed > 0.25 ? Math.min(idealHalfSpan / Math.max(0.25, loco.speed), 0.22) : 0;
 
     this.stepCooldown = Math.max(0, this.stepCooldown - dt);
+
+    const yaw = loco.yawSpring.value;
+    const fwdX = Math.sin(yaw);
+    const fwdZ = Math.cos(yaw);
 
     const idealL = this._computeIdealFootWorld(loco, level, 1, stanceHalfWidth, 0);
     const idealR = this._computeIdealFootWorld(loco, level, -1, stanceHalfWidth, 0);
 
     const errL = Math.hypot(this.leftFoot.worldX - idealL.x, this.leftFoot.worldZ - idealL.z);
     const errR = Math.hypot(this.rightFoot.worldX - idealR.x, this.rightFoot.worldZ - idealR.z);
+    const relFwdL = (this.leftFoot.worldX - loco.position.x) * fwdX + (this.leftFoot.worldZ - loco.position.z) * fwdZ;
+    const relFwdR = (this.rightFoot.worldX - loco.position.x) * fwdX + (this.rightFoot.worldZ - loco.position.z) * fwdZ;
     const yawErrL = Math.abs(deltaAngle(this.leftFoot.yaw, idealL.yaw));
     const yawErrR = Math.abs(deltaAngle(this.rightFoot.yaw, idealR.yaw));
 
-    const moveThreshold = lerp(0.09, lerp(0.22, 0.34, smoothstep(1.5, 7.8, loco.speed)), smoothstep(0.08, 0.85, loco.speed));
-    const maxSafeStanceReach = lerp(0.44, 0.56, isRunning);
+    const moveThreshold = lerp(0.09, idealHalfSpan * 0.90, smoothstep(0.08, 0.85, loco.speed));
+    const maxSafeStanceReach = Math.max(0.42, Math.min(0.62, idealHalfSpan * 1.28));
     const yawThreshold = 0.44;
 
     const bothStance = !this.leftFoot.swinging && !this.rightFoot.swinging;
-    const minInterval = isRunning > 0.25 ? stepPeriod * 0.45 : stepPeriod * 0.42;
+    // Keep L & R strictly alternating while matching real flight-phase overlap at higher speeds
+    const minInterval = stepPeriod * lerp(0.72, 0.58, isRunning);
 
-    const lForced = !this.leftFoot.swinging && errL > maxSafeStanceReach;
-    const rForced = !this.rightFoot.swinging && errR > maxSafeStanceReach;
+    const allowEmergency = this.stepCooldown <= stepPeriod * 0.28;
+    const lForced = !this.leftFoot.swinging && (
+      (allowEmergency && errL > maxSafeStanceReach && relFwdL < 0.04) ||
+      (errL > maxSafeStanceReach * 1.48)
+    );
+    const rForced = !this.rightFoot.swinging && (
+      (allowEmergency && errR > maxSafeStanceReach && relFwdR < 0.04) ||
+      (errR > maxSafeStanceReach * 1.48)
+    );
 
-    const otherSwingProg = this.leftFoot.swinging
-      ? this.leftFoot.swingTime / this.leftFoot.swingDuration
-      : this.rightFoot.swinging
-        ? this.rightFoot.swingTime / this.rightFoot.swingDuration
-        : 1;
-    const canOverlap = isRunning > 0.2 && otherSwingProg > lerp(0.48, 0.34, smoothstep(5.0, 8.2, loco.speed));
+    const lastFoot = this.lastSteppedSide === 1 ? this.leftFoot : this.rightFoot;
+    const lastSwingProg = lastFoot.swinging ? lastFoot.swingTime / lastFoot.swingDuration : 1;
+    // Allow true running flight phase once the previously launched foot has progressed sufficiently
+    const canOverlap = (isRunning > 0.15 || loco.speed > 2.2) && lastSwingProg > lerp(0.62, 0.44, isSprinting);
 
     if (lForced || rForced || ((bothStance || canOverlap) && this.stepCooldown <= 0)) {
       const lNeeds = lForced || (!this.leftFoot.swinging && (errL > moveThreshold || yawErrL > yawThreshold));
@@ -478,27 +521,43 @@ export class GaitAnimator {
       if (lNeeds || rNeeds) {
         let pickLeft;
         if (lNeeds && rNeeds) {
-          const scoreL = errL + yawErrL * 0.25 + (this.lastSteppedSide === -1 ? 0.08 : 0);
-          const scoreR = errR + yawErrR * 0.25 + (this.lastSteppedSide === 1 ? 0.08 : 0);
+          // Strongly favor strict L/R alternation when both legs qualify
+          const scoreL = errL + yawErrL * 0.25 + (this.lastSteppedSide === -1 ? 0.32 : 0);
+          const scoreR = errR + yawErrR * 0.25 + (this.lastSteppedSide === 1 ? 0.32 : 0);
           pickLeft = scoreL >= scoreR;
         } else {
           pickLeft = lNeeds;
         }
 
-        const chosen = pickLeft ? this.leftFoot : this.rightFoot;
-        const target = this._computeIdealFootWorld(loco, level, chosen.side, stanceHalfWidth, loco.speed > 0.25 ? lookAheadTime : 0);
-        const stepDist = Math.hypot(target.x - chosen.worldX, target.z - chosen.worldZ);
-        const scaledHeight = stepHeight * clamp(stepDist / 0.26, 0.45, 1.12);
-        const scaledDur = loco.speed > 0.3 ? swingDuration : clamp(0.19 + stepDist * 0.12, 0.17, 0.26);
-        this._startStep(chosen, target, scaledDur, scaledHeight);
-        this.stepCooldown = minInterval;
+        // Extra anti-double-step guard when moving forward steadily
+        const otherIsFresh =
+          (pickLeft ? this.rightFoot.swinging && this.rightFoot.swingTime < stepPeriod * 0.45 : this.leftFoot.swinging && this.leftFoot.swingTime < stepPeriod * 0.45);
+        const emergencyOverride = (pickLeft && errL > maxSafeStanceReach * 1.48) || (!pickLeft && errR > maxSafeStanceReach * 1.48);
+
+        if (!otherIsFresh || emergencyOverride) {
+          const chosen = pickLeft ? this.leftFoot : this.rightFoot;
+          const activeLead = loco.speed > 0.25 ? leadAheadTime : 0;
+          const scaledDur = loco.speed > 0.3 ? swingDuration : 0.20;
+          const target = this._computeIdealFootWorld(
+            loco,
+            level,
+            chosen.side,
+            stanceHalfWidth,
+            loco.speed > 0.25 ? scaledDur + activeLead : 0
+          );
+          const stepDist = Math.hypot(target.x - chosen.worldX, target.z - chosen.worldZ);
+          const scaledHeight = stepHeight * clamp(stepDist / 0.26, 0.45, 1.12);
+          const finalDur = loco.speed > 0.3 ? swingDuration : clamp(0.19 + stepDist * 0.12, 0.17, 0.26);
+          this._startStep(chosen, target, finalDur, scaledHeight, activeLead);
+          this.stepCooldown = minInterval;
+        }
       }
     }
 
-    if (this.leftFoot.swinging) this._updateFootSwing(this.leftFoot, dt, loco, level, stanceHalfWidth, swingDuration);
+    if (this.leftFoot.swinging) this._updateFootSwing(this.leftFoot, dt, loco, level, stanceHalfWidth);
     else this._updateStanceFoot(this.leftFoot, loco, level, dt);
 
-    if (this.rightFoot.swinging) this._updateFootSwing(this.rightFoot, dt, loco, level, stanceHalfWidth, swingDuration);
+    if (this.rightFoot.swinging) this._updateFootSwing(this.rightFoot, dt, loco, level, stanceHalfWidth);
     else this._updateStanceFoot(this.rightFoot, loco, level, dt);
   }
 
@@ -910,8 +969,37 @@ export class GaitAnimator {
     }
   }
 
+  _capturePoseSnapshot() {
+    for (const [name, bone] of Object.entries(this.rig.bones)) {
+      this._snapQuats[name].copy(bone.quaternion);
+      this._snapPos[name].copy(bone.position);
+    }
+    this._fadeTime = 0;
+  }
+
+  _applyPoseFade(dt) {
+    if (this._fadeTime >= this._fadeDuration) return;
+    this._fadeTime += dt;
+    const alpha = smootherstep(clamp(this._fadeTime / this._fadeDuration, 0, 1));
+    for (const [name, bone] of Object.entries(this.rig.bones)) {
+      bone.quaternion.slerpQuaternions(this._snapQuats[name], bone.quaternion, alpha);
+      if (name === 'hips' || name.startsWith('thigh') || name.startsWith('shin') || name.startsWith('foot')) {
+        bone.position.lerpVectors(this._snapPos[name], bone.position, alpha);
+      }
+    }
+  }
+
   update(dt, loco, level) {
     this.idleTime += dt;
+
+    // Trigger smooth bone cross-fade whenever switching into or out of parkour modes
+    const isParkourMode = (m) => m === 'vault' || m === 'mantle' || m === 'climb';
+    if (this._lastMode !== loco.locoMode) {
+      if (isParkourMode(this._lastMode) || isParkourMode(loco.locoMode)) {
+        this._capturePoseSnapshot();
+      }
+      this._lastMode = loco.locoMode;
+    }
 
     // Trigger dust events on parkour transitions!
     if (loco.justVaulted && loco.parkour) {
@@ -924,17 +1012,20 @@ export class GaitAnimator {
       this._emitDust(loco.parkour.wallX, loco.position.y + 1.2, loco.parkour.wallZ, 3, 0.5, loco.parkour.nx * 0.5, loco.parkour.nz * 0.5);
     }
 
-    // Delegate cleanly to dedicated parkour animators!
+    // Delegate cleanly to dedicated parkour animators with cross-fade!
     if (loco.locoMode === 'vault' && loco.parkour) {
       this._animateVault(loco);
+      this._applyPoseFade(dt);
       return;
     }
     if (loco.locoMode === 'mantle' && loco.parkour) {
       this._animateMantle(loco);
+      this._applyPoseFade(dt);
       return;
     }
     if (loco.locoMode === 'climb' && loco.parkour) {
       this._animateClimb(loco);
+      this._applyPoseFade(dt);
       return;
     }
 
@@ -942,6 +1033,13 @@ export class GaitAnimator {
     const yaw = loco.yawSpring.value;
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
+
+    if (loco.isGrounded) {
+      this._updateSteppingLogic(dt, loco, level, params);
+    }
+    this._updateGaitPhase(dt, loco, params);
+
+    // Compute leg positions AFTER stepping update (eliminates 1-substep leg-to-arm phase lag!)
     const lFwd = (this.leftFoot.worldX - loco.position.x) * fwdX + (this.leftFoot.worldZ - loco.position.z) * fwdZ;
     const rFwd = (this.rightFoot.worldX - loco.position.x) * fwdX + (this.rightFoot.worldZ - loco.position.z) * fwdZ;
 
@@ -1002,14 +1100,9 @@ export class GaitAnimator {
     const chestLead = this.chestLeadSpring.step(loco.chestLeadYaw, 0.095, dt);
     const armBrace = this.armBraceSpring.step(Math.max(stopBrace * 0.9, pivotDip * 0.85, impArm * 0.8), 0.085, dt);
 
-    if (loco.isGrounded) {
-      this._updateSteppingLogic(dt, loco, level, params);
-    }
-    this._updateGaitPhase(dt, loco, params);
-
     const root = this.rig.root;
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
-    root.rotation.set(0, yaw, 0);
+    root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
     const breathWave = Math.sin(this.idleTime * 1.65);
@@ -1017,8 +1110,8 @@ export class GaitAnimator {
     const legSeparation = lFwd - rFwd;
 
     const moving = (1 - loco.idleWeight) * (1 - airBlend);
-    const runBlend = smoothstep(2.0, 5.4, loco.speed);
-    const sprintBlend = smoothstep(5.4, 8.3, loco.speed);
+    const runBlend = smoothstep(LOCOMOTION_CONFIG.walkSpeed, LOCOMOTION_CONFIG.runSpeed, loco.speed);
+    const sprintBlend = smoothstep(LOCOMOTION_CONFIG.runSpeed, LOCOMOTION_CONFIG.sprintSpeed, loco.speed);
 
     const maxReach = (RIG_CONFIG.thighLength + RIG_CONFIG.shinLength) * 0.94;
     const reqDropL = Math.max(0, Math.hypot(lFwd, params.stanceHalfWidth * 0.15) - 0.16);
@@ -1245,6 +1338,9 @@ export class GaitAnimator {
       this.rig.contactShadow.scale.set(scale, 1, scale * 1.1);
       this.rig.contactShadow.material.opacity = clamp(1.0 - dist * 0.34, 0.22, 1.0);
     }
+
+    // Smooth cross-fade when transitioning back out of parkour modes
+    this._applyPoseFade(dt);
 
     this.footDebug.left.world.set(this.leftFoot.worldX, this.leftFoot.worldY, this.leftFoot.worldZ);
     this.footDebug.left.target.set(this.leftFoot.targetX, this.leftFoot.targetY + RIG_CONFIG.ankleHeight, this.leftFoot.targetZ);

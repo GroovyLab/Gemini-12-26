@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import {
   SpringAngle,
   SpringScalar,
@@ -9,6 +10,10 @@ import {
   smoothstep,
 } from '../core/springs.js';
 import { LOCOMOTION_CONFIG } from './rigConfig.js';
+
+const _yAxis = new THREE.Vector3(0, 1, 0);
+const _targetQuat = new THREE.Quaternion();
+const _eulerCheck = new THREE.Euler(0, 0, 0, 'YXZ');
 
 /**
  * Grounded 3D locomotion & parkour controller:
@@ -71,7 +76,8 @@ export class LocomotionState {
     this._inWallContact = false;
     this._nextVaultHand = 1;
 
-    // Orientation & anticipation lead
+    // Orientation (THREE.Quaternion.slerp root rotation) & anticipation lead
+    this.quaternion = new THREE.Quaternion();
     this.yawSpring = new SpringAngle(0);
     this.yawRate = 0;
     this.headLeadYaw = 0;
@@ -152,6 +158,7 @@ export class LocomotionState {
     this._bumpCooldown = 0;
     this._inWallContact = false;
 
+    this.quaternion.identity();
     this.yawSpring.reset(0);
     this.headLeadYaw = 0;
     this.chestLeadYaw = 0;
@@ -200,7 +207,7 @@ export class LocomotionState {
     this.coyoteTimer = 0;
     this.justVaulted = true;
     // Align facing smoothly straight over the obstacle
-    this.yawSpring.step(Math.atan2(-target.nx, -target.nz), 0.04, 0.016);
+    this._slerpYaw(Math.atan2(-target.nx, -target.nz), 0.04, 0.016);
   }
 
   _beginMantle(target) {
@@ -248,6 +255,14 @@ export class LocomotionState {
     this.justGrabbedWall = true;
   }
 
+  _slerpYaw(targetYaw, smoothTime, dt) {
+    _targetQuat.setFromAxisAngle(_yAxis, targetYaw);
+    const slerpAlpha = 1 - Math.exp(-(2.2 / Math.max(0.02, smoothTime)) * dt);
+    this.quaternion.slerp(_targetQuat, slerpAlpha);
+    _eulerCheck.setFromQuaternion(this.quaternion, 'YXZ');
+    this.yawSpring.value = _eulerCheck.y;
+  }
+
   _stepVault(dt) {
     this.modeTimer += dt;
     const p = this.parkour;
@@ -291,7 +306,7 @@ export class LocomotionState {
     this.speed = carrySpeed;
     this.distanceToGround = Math.max(0, this.position.y - p.landY);
 
-    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.10, dt);
+    this._slerpYaw(Math.atan2(dirX, dirZ), 0.10, dt);
     this.leanPitchSpring.step(0.18 * Math.sin(rawT * Math.PI), 0.10, dt);
     this.leanRollSpring.step(0, 0.10, dt);
 
@@ -362,7 +377,7 @@ export class LocomotionState {
     this.speed = 0;
     this.distanceToGround = 0;
 
-    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.10, dt);
+    this._slerpYaw(Math.atan2(dirX, dirZ), 0.10, dt);
     this.leanPitchSpring.step(0, 0.12, dt);
     this.leanRollSpring.step(0, 0.12, dt);
 
@@ -387,7 +402,7 @@ export class LocomotionState {
 
     // Facing straight INTO the wall
     const intoWallYaw = Math.atan2(-p.nx, -p.nz);
-    this.yawSpring.step(intoWallYaw, 0.08, dt);
+    this._slerpYaw(intoWallYaw, 0.08, dt);
     this.leanPitchSpring.step(-0.06, 0.1, dt);
     this.leanRollSpring.step(0, 0.1, dt);
 
@@ -746,8 +761,12 @@ export class LocomotionState {
             nz: col.nz,
           };
           this._bumpCooldown = 0.45;
-          this.velocity.x += col.nx * intoWallSpeed * 0.42;
-          this.velocity.z += col.nz * intoWallSpeed * 0.42;
+          this.velocity.x += col.nx * intoWallSpeed * 1.35;
+          this.velocity.z += col.nz * intoWallSpeed * 1.35;
+        } else if (intoWallSpeed > 0) {
+          // Project out velocity pushing into the wall while preserving smooth tangential sliding
+          this.velocity.x += col.nx * intoWallSpeed;
+          this.velocity.z += col.nz * intoWallSpeed;
         }
         this._inWallContact = true;
       } else {
@@ -780,10 +799,15 @@ export class LocomotionState {
         this.modeTimer = 0;
         this.airTime = 0;
       } else {
-        // Tighter glue on sloped ramps so sprinting downhill never floats!
         const deltaH = Math.abs(this.position.y - info.height);
-        this.position.y = deltaH < 0.14 ? expDamp(this.position.y, info.height, 48, dt) : expDamp(this.position.y, info.height, 26, dt);
-        if (Math.abs(this.position.y - info.height) < 0.003) this.position.y = info.height;
+        if (info.ny > 0.995 && deltaH < 0.08) {
+          // Exact ground snap on flat decks/floor (zero micro-floating or sinking)
+          this.position.y = info.height;
+        } else {
+          // Tight exponential tracking on sloped ramps and step-ups
+          this.position.y = deltaH < 0.16 ? expDamp(this.position.y, info.height, 52, dt) : expDamp(this.position.y, info.height, 28, dt);
+          if (Math.abs(this.position.y - info.height) < 0.002) this.position.y = info.height;
+        }
         this.velocity.y = 0;
       }
     } else {
@@ -805,24 +829,35 @@ export class LocomotionState {
     this.distanceToGround = Math.max(0, this.position.y - info.height);
     this.speed = Math.hypot(this.velocity.x, this.velocity.z);
 
+    // Smooth framerate-independent root orientation using THREE.Quaternion.slerp
+    let targetYaw = this.yawSpring.value;
+    let turnSmooth = 0.16;
+    let shouldTurn = false;
     if (this.locoMode === 'pivot') {
-      this.yawSpring.step(this.pivotTargetYaw, c.turnSmoothTimePivot, dt);
+      targetYaw = this.pivotTargetYaw;
+      turnSmooth = c.turnSmoothTimePivot;
+      shouldTurn = true;
     } else if (sMag > 0.06 || this.speed > 0.25) {
       const steerX = sMag > 0.12 ? this.inputDir.x : this.velocity.x;
       const steerZ = sMag > 0.12 ? this.inputDir.z : this.velocity.z;
-      const targetYaw = Math.atan2(steerX, steerZ);
-
-      const turnSmooth = !this.isGrounded
+      targetYaw = Math.atan2(steerX, steerZ);
+      turnSmooth = !this.isGrounded
         ? 0.30
         : this.speed < 0.5
           ? c.turnSmoothTimeIdle
-          : this.speed < 2.9
+          : this.speed < 2.65
             ? c.turnSmoothTimeWalk
-            : this.speed < 6.2
+            : this.speed < 5.65
               ? c.turnSmoothTimeRun
               : c.turnSmoothTimeSprint;
-
-      this.yawSpring.step(targetYaw, turnSmooth, dt);
+      shouldTurn = true;
+    }
+    if (shouldTurn) {
+      _targetQuat.setFromAxisAngle(_yAxis, targetYaw);
+      const slerpAlpha = 1 - Math.exp(-(2.2 / Math.max(0.02, turnSmooth)) * dt);
+      this.quaternion.slerp(_targetQuat, slerpAlpha);
+      _eulerCheck.setFromQuaternion(this.quaternion, 'YXZ');
+      this.yawSpring.value = _eulerCheck.y;
     }
 
     const yaw = this.yawSpring.value;
