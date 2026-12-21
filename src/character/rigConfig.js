@@ -1,6 +1,6 @@
 /**
- * Single source of truth for mannequin proportions (meters)
- * and locomotion / gait tuning parameters.
+ * Single source of truth for mannequin proportions (meters),
+ * locomotion physics, jump feel, and biomechanics-tuned gait parameters.
  *
  * Total height: ~1.78m (standard realistic game-dev mannequin).
  */
@@ -10,18 +10,18 @@ export const RIG_CONFIG = {
   footLength: 0.255,
   footWidth: 0.098,
   heelOffset: 0.055,
-  ballOffset: 0.135, // Distance from ankle forward to ball of foot (toe pivot)
+  ballOffset: 0.135,
   toeLength: 0.065,
 
   shinLength: 0.425,
   thighLength: 0.440,
   hipHalfWidth: 0.102,
-  neutralHipHeight: 0.928, // Slight athletic micro-bend (straight leg = 0.950)
+  neutralHipHeight: 0.928,
 
   // Upper body
   spineHeight: 0.138,
   chestHeight: 0.195,
-  neckBaseHeight: 0.220, // From chest pivot to neck pivot
+  neckBaseHeight: 0.220,
   neckHeight: 0.088,
 
   // Arms
@@ -34,62 +34,73 @@ export const RIG_CONFIG = {
 };
 
 export const LOCOMOTION_CONFIG = {
-  // Target ground speeds (m/s)
-  walkSpeed: 1.65,
-  runSpeed: 4.45,
-  sprintSpeed: 6.45,
+  // Quicker, more athletic ground speeds (m/s)
+  walkSpeed: 2.25,
+  runSpeed: 5.75,
+  sprintSpeed: 8.35,
 
-  // Acceleration / deceleration critically-damped smooth times (seconds)
-  accelSmoothTime: 0.19,
-  decelSmoothTime: 0.16,
-  sprintAccelSmoothTime: 0.28,
-  inputSmoothTime: 0.09,
+  // Snappier critically-damped responsiveness (still C1/C2 continuous!)
+  accelSmoothTime: 0.115,
+  decelSmoothTime: 0.105,
+  sprintAccelSmoothTime: 0.17,
+  airAccelSmoothTime: 0.22,
+  inputSmoothTime: 0.052,
 
-  // Turning responsiveness (higher smoothTime = wider athletic arc)
-  turnSmoothTimeIdle: 0.18,
-  turnSmoothTimeWalk: 0.16,
-  turnSmoothTimeRun: 0.20,
-  turnSmoothTimeSprint: 0.24,
+  // Agile turning arcs
+  turnSmoothTimeIdle: 0.11,
+  turnSmoothTimeWalk: 0.11,
+  turnSmoothTimeRun: 0.13,
+  turnSmoothTimeSprint: 0.16,
 
-  // Speed blend thresholds (continuous smoothstep bands)
-  walkBlendEnd: 2.25,
-  runBlendStart: 1.55,
-  runBlendEnd: 4.85,
-  sprintBlendStart: 4.15,
-  sprintBlendEnd: 6.5,
+  // Continuous smoothstep speed blend bands
+  walkBlendEnd: 2.85,
+  runBlendStart: 2.05,
+  runBlendEnd: 6.25,
+  sprintBlendStart: 5.65,
+  sprintBlendEnd: 8.35,
 
-  // Inertial leaning / banking
-  forwardLeanPerAccel: 0.026,
-  forwardLeanWalk: 0.045,
-  forwardLeanRun: 0.21,
-  forwardLeanSprint: 0.30,
-  bankPerYawVelSpeed: 0.016,
-  maxBankAngle: 0.27,
-  maxForwardLean: 0.38,
+  // Jump physics (snappy parkour arc: tap ~1.12m, hold ~1.48m — clears blocks effortlessly!)
+  jumpVelocity: 7.85,
+  gravity: 20.5,
+  fallGravityMultiplier: 1.32, // Crisp athletic descent
+  lowJumpGravityMultiplier: 1.28, // Still generous on a quick Space tap!
+  maxFallSpeed: 26.0,
+  coyoteTime: 0.12,
+  jumpBufferTime: 0.13,
+  stepUpTolerance: 0.30,
+  airLedgeForgiveness: 0.24,
+  collisionRadius: 0.34,
+
+  // Inertial leaning / banking (lean from ankles into speed!)
+  forwardLeanPerAccel: 0.020,
+  forwardLeanWalk: 0.05,
+  forwardLeanRun: 0.22,
+  forwardLeanSprint: 0.33,
+  bankPerYawVelSpeed: 0.013,
+  maxBankAngle: 0.29,
+  maxForwardLean: 0.42,
   maxBackLean: -0.14,
 };
 
 export const GAIT_CONFIG = {
-  // Foot placement & stride feel
-  stanceHalfWidthWalk: 0.106,
-  stanceHalfWidthRun: 0.068,
+  // Stance width narrows cleanly from walk -> run -> sprint (real biomechanics!)
   stanceHalfWidthIdle: 0.108,
+  stanceHalfWidthWalk: 0.098,
+  stanceHalfWidthRun: 0.058,
+  stanceHalfWidthSprint: 0.045,
 
-  // Cadence & step height (smoothly interpolated by speed)
-  walkCadence: 1.92,   // Steps per second at walkSpeed
-  runCadence: 3.15,    // Steps per second at runSpeed
-  sprintCadence: 3.75,
+  // Cadence (steps per second) — athletic 180-210+ SPM range!
+  walkCadence: 2.15,
+  runCadence: 3.45,
+  sprintCadence: 4.15,
 
-  walkStepLength: 0.70,
-  runStepLength: 1.08,
-  sprintStepLength: 1.36,
+  // Foot swing height (peak heel lift during rear whip)
+  walkStepHeight: 0.10,
+  runStepHeight: 0.29,
+  sprintStepHeight: 0.38,
 
-  walkStepHeight: 0.095,
-  runStepHeight: 0.24,
-  sprintStepHeight: 0.33,
-
-  // Duty factor (fraction of full 2-step cycle each foot spends on ground)
+  // Duty factor (% of full stride cycle each foot stays on ground)
   walkDuty: 0.58,
   runDuty: 0.36,
-  sprintDuty: 0.29,
+  sprintDuty: 0.27,
 };

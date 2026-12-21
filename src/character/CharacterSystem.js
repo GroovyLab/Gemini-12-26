@@ -4,16 +4,14 @@ import { GaitAnimator } from './GaitAnimator.js';
 
 /**
  * Unified facade tying together the rigged mannequin mesh,
- * velocity/locomotion controller, and procedural IK animator.
- *
- * Future character abilities (jump, crouch, dodge, vault, look-at IK)
- * attach cleanly here as modular layers/states.
+ * velocity/jump locomotion controller, and biomechanics IK animator.
  */
 export class CharacterSystem {
-  constructor(scene) {
+  constructor(scene, level = null) {
     this.rig = new MannequinRig();
     this.locomotion = new LocomotionState();
     this.animator = new GaitAnimator(this.rig);
+    this.level = level;
 
     scene.add(this.rig.root);
     this.reset();
@@ -21,13 +19,23 @@ export class CharacterSystem {
 
   reset() {
     this.locomotion.reset();
-    this.animator.reset(0, 0, 0);
-    this.animator.update(1 / 120, this.locomotion);
+    this.animator.reset(0, 0, 0, 0);
+    this.animator.update(1 / 120, this.locomotion, this.level);
   }
 
-  step(dt, moveInput, camForward, camRight, isRunHeld, isWalkHeld, isSprintHeld) {
-    this.locomotion.step(dt, moveInput, camForward, camRight, isRunHeld, isWalkHeld, isSprintHeld);
-    this.animator.update(dt, this.locomotion);
+  step(dt, moveInput, camForward, camRight, isSprintHeld, isWalkHeld, jumpPressed, isJumpHeld) {
+    this.locomotion.step(
+      dt,
+      moveInput,
+      camForward,
+      camRight,
+      isSprintHeld,
+      isWalkHeld,
+      jumpPressed,
+      isJumpHeld,
+      this.level
+    );
+    this.animator.update(dt, this.locomotion, this.level);
   }
 
   getWorldPosition() {

@@ -13,11 +13,11 @@ export class DevOverlay {
   _render() {
     this.rootEl.innerHTML = `
       <div id="player-hints" class="player-hints" aria-label="Controls">
-        <span class="hint-item"><span class="kbd">WASD</span> Walk</span>
-        <span class="hint-item"><span class="kbd">Shift</span> Run</span>
-        <span class="hint-item"><span class="kbd">E</span> Sprint</span>
+        <span class="hint-item"><span class="kbd">WASD</span> Run</span>
+        <span class="hint-item"><span class="kbd">Shift</span> Sprint</span>
+        <span class="hint-item"><span class="kbd">Space</span> Jump</span>
+        <span class="hint-item"><span class="kbd">Alt</span> Walk</span>
         <span class="hint-item"><span class="kbd">Drag</span> Camera</span>
-        <span class="hint-item"><span class="kbd">Scroll</span> Zoom</span>
       </div>
     `;
     this.hintsEl = this.rootEl.querySelector('#player-hints');

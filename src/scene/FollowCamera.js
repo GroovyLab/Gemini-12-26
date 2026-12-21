@@ -2,31 +2,29 @@ import { SpringAngle, SpringScalar, SpringVec3, clamp, wrapAngle } from '../core
 
 /**
  * Smooth critically-damped third-person orbit camera.
- * Supports free orbit, zoom, subtle follow-lookahead, and preset angles
- * (side profile for stride inspection, front 3/4, follow orbit).
+ * Tracks horizontal position with subtle look-ahead AND vertical elevation
+ * smoothly so jumping and climbing platforms never jitter.
  */
 export class FollowCamera {
   constructor(camera) {
     this.camera = camera;
     this.preset = 'follow'; // 'follow' | 'side' | 'front'
 
-    // Desired orbit parameters (spherical around pivot)
-    // Start behind the character with a subtle 3/4 angle so W moves forward naturally
-    this.targetYaw = Math.PI * 0.94;
-    this.targetPitch = 0.21;
-    this.targetDistance = 4.9;
+    // Almost straight behind character so W runs dead-center onto the stepped course ahead
+    this.targetYaw = Math.PI * 0.99;
+    this.targetPitch = 0.22;
+    this.targetDistance = 5.2;
 
-    // Critically damped camera state
     this.yawSpring = new SpringAngle(this.targetYaw);
     this.pitchSpring = new SpringScalar(this.targetPitch);
     this.distSpring = new SpringScalar(this.targetDistance);
-    this.pivotSpring = new SpringVec3(0, 1.05, 0);
+    this.pivotSpring = new SpringVec3(0, 1.08, 0);
 
     this.minPitch = -0.02;
     this.maxPitch = 1.32;
     this.minDistance = 1.8;
     this.maxDistance = 16.0;
-    this.pivotHeight = 1.04;
+    this.pivotHeight = 1.08;
 
     this.applyImmediate(0, 0, 0);
   }
@@ -36,28 +34,24 @@ export class FollowCamera {
     if (preset === 'side') {
       this.targetYaw = wrapAngle(characterYaw + Math.PI * 0.5);
       this.targetPitch = 0.08;
-      this.targetDistance = 4.5;
+      this.targetDistance = 4.6;
     } else if (preset === 'front') {
       this.targetYaw = wrapAngle(characterYaw);
       this.targetPitch = 0.14;
       this.targetDistance = 4.2;
     } else {
-      this.targetPitch = 0.21;
-      this.targetDistance = 4.9;
+      this.targetPitch = 0.22;
+      this.targetDistance = 5.2;
     }
   }
 
   reset(characterYaw = 0) {
     this.preset = 'follow';
-    this.targetYaw = wrapAngle(characterYaw + Math.PI * 0.94);
-    this.targetPitch = 0.21;
-    this.targetDistance = 4.9;
+    this.targetYaw = wrapAngle(characterYaw + Math.PI * 0.99);
+    this.targetPitch = 0.22;
+    this.targetDistance = 5.2;
   }
 
-  /**
-   * Horizontal forward direction vector (normalized XZ) projected from camera view.
-   * Used for camera-relative WASD locomotion.
-   */
   getForwardXZ() {
     const yaw = this.yawSpring.value;
     return {
@@ -74,8 +68,8 @@ export class FollowCamera {
     };
   }
 
-  applyImmediate(charX, charZ, charYaw = 0) {
-    this.pivotSpring.reset(charX, this.pivotHeight, charZ);
+  applyImmediate(charX, charY, charZ) {
+    this.pivotSpring.reset(charX, charY + this.pivotHeight, charZ);
     this.yawSpring.reset(this.targetYaw);
     this.pitchSpring.reset(this.targetPitch);
     this.distSpring.reset(this.targetDistance);
@@ -83,7 +77,6 @@ export class FollowCamera {
   }
 
   update(dt, charPos, charVel, charYaw, deltas, isDragging) {
-    // Consume user drag/zoom
     if (Math.abs(deltas.orbitX) > 0 || Math.abs(deltas.orbitY) > 0) {
       if (this.preset !== 'follow') {
         this.preset = 'follow';
@@ -100,23 +93,26 @@ export class FollowCamera {
       );
     }
 
-    // Track character profile smoothly in Side/Front inspection presets
     if (!isDragging && this.preset === 'side') {
       this.targetYaw = wrapAngle(charYaw + Math.PI * 0.5);
     } else if (!isDragging && this.preset === 'front') {
       this.targetYaw = wrapAngle(charYaw);
     }
 
-    // Subtle velocity look-ahead keeps the mannequin comfortably framed
-    const lookAheadFactor = this.preset === 'side' ? 0.14 : 0.08;
+    const lookAheadFactor = this.preset === 'side' ? 0.12 : 0.075;
     const targetPivotX = charPos.x + charVel.x * lookAheadFactor;
     const targetPivotZ = charPos.z + charVel.z * lookAheadFactor;
+    const targetPivotY = charPos.y + this.pivotHeight;
 
     const safeDt = Math.min(0.05, Math.max(0.0001, dt));
-    this.pivotSpring.step(targetPivotX, this.pivotHeight, targetPivotZ, 0.16, safeDt);
-    this.yawSpring.step(this.targetYaw, isDragging ? 0.055 : 0.14, safeDt);
-    this.pitchSpring.step(this.targetPitch, isDragging ? 0.055 : 0.14, safeDt);
-    this.distSpring.step(this.targetDistance, 0.14, safeDt);
+    this.pivotSpring.x.step(targetPivotX, 0.12, safeDt);
+    this.pivotSpring.z.step(targetPivotZ, 0.12, safeDt);
+    // Slightly softer vertical tracking so short hops stay calm and grounded
+    this.pivotSpring.y.step(targetPivotY, 0.18, safeDt);
+
+    this.yawSpring.step(this.targetYaw, isDragging ? 0.05 : 0.12, safeDt);
+    this.pitchSpring.step(this.targetPitch, isDragging ? 0.05 : 0.12, safeDt);
+    this.distSpring.step(this.targetDistance, 0.13, safeDt);
 
     this._writeCameraTransform();
   }
@@ -132,10 +128,10 @@ export class FollowCamera {
 
     const cosPitch = Math.cos(pitch);
     const camX = px + Math.sin(yaw) * cosPitch * dist;
-    const camY = Math.max(0.18, py + Math.sin(pitch) * dist);
+    const camY = Math.max(0.22, py + Math.sin(pitch) * dist);
     const camZ = pz + Math.cos(yaw) * cosPitch * dist;
 
     this.camera.position.set(camX, camY, camZ);
-    this.camera.lookAt(px, py - 0.04, pz);
+    this.camera.lookAt(px, py - 0.05, pz);
   }
 }

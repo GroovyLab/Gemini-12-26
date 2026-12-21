@@ -1,6 +1,6 @@
 /**
- * Unified input handler for keyboard movement, camera orbit/zoom,
- * and extensible action callbacks for future features (jump, crouch, etc.).
+ * Unified input handler for keyboard movement, jump buffering,
+ * camera orbit/zoom, and extensible action callbacks.
  */
 export class InputManager {
   constructor(domElement) {
@@ -16,11 +16,11 @@ export class InputManager {
     this._lastPointerX = 0;
     this._lastPointerY = 0;
 
+    // One-shot jump buffer trigger (consumed inside fixed simulation step)
+    this._jumpPressed = false;
+
     // One-shot callbacks for toggle/reset actions
     this._listeners = new Map();
-
-    // Double-tap / modifier state
-    this.capsWalkLock = false;
 
     this._bindEvents();
   }
@@ -60,16 +60,31 @@ export class InputManager {
     return { x, z, magnitude: Math.min(1, len) };
   }
 
-  isRunHeld() {
-    return this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+  isSprintHeld() {
+    return (
+      this.keys.has('ShiftLeft') ||
+      this.keys.has('ShiftRight') ||
+      this.keys.has('KeyE')
+    );
   }
 
   isWalkHeld() {
-    return this.keys.has('AltLeft') || this.keys.has('AltRight') || this.keys.has('ControlLeft');
+    return (
+      this.keys.has('AltLeft') ||
+      this.keys.has('AltRight') ||
+      this.keys.has('ControlLeft') ||
+      this.keys.has('ControlRight')
+    );
   }
 
-  isSprintHeld() {
-    return this.keys.has('KeyE');
+  isJumpHeld() {
+    return this.keys.has('Space');
+  }
+
+  consumeJumpPressed() {
+    const v = this._jumpPressed;
+    this._jumpPressed = false;
+    return v;
   }
 
   consumeCameraDeltas() {
@@ -86,7 +101,6 @@ export class InputManager {
 
   _bindEvents() {
     this._onKeyDown = (e) => {
-      // Ignore hotkeys while typing in inputs
       const tag = e.target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -104,13 +118,10 @@ export class InputManager {
       }
 
       if (!wasDown) {
+        if (e.code === 'Space') this._jumpPressed = true;
         if (e.code === 'KeyR') this._emit('reset');
         if (e.code === 'KeyP') this._emit('togglePause');
         if (e.code === 'Period') this._emit('stepFrame');
-        if (e.code === 'Tab') {
-          e.preventDefault();
-          this._emit('toggleInspector');
-        }
       }
     };
 
@@ -120,6 +131,7 @@ export class InputManager {
 
     this._onBlur = () => {
       this.keys.clear();
+      this._jumpPressed = false;
       this.isDragging = false;
       this._activePointerId = null;
     };

@@ -11,7 +11,6 @@ function bootstrap() {
   const canvas = document.getElementById('viewport');
   const hudRoot = document.getElementById('hud-root');
 
-  // Renderer configured for crisp matte grey tonal range & soft shadows
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: true,
@@ -25,7 +24,6 @@ function bootstrap() {
   renderer.toneMappingExposure = 1.04;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-  // Perspective camera with natural third-person focal length (~45° FOV)
   const camera = new THREE.PerspectiveCamera(
     45,
     window.innerWidth / window.innerHeight,
@@ -33,15 +31,14 @@ function bootstrap() {
     220
   );
 
-  // Build world, character, camera, input, and minimal player HUD
+  // Build world with jumpable obstacles, character, camera, input, and minimal HUD
   const gymScene = new TestGymScene(renderer);
-  const character = new CharacterSystem(gymScene.scene);
+  const character = new CharacterSystem(gymScene.scene, gymScene.level);
   const followCam = new FollowCamera(camera);
   const input = new InputManager(canvas);
   const debugVisuals = new DebugVisuals(gymScene.scene, character.rig);
   const overlay = new DevOverlay(hudRoot);
 
-  // Initial framing behind character
   followCam.applyImmediate(0, 0, 0);
   gymScene.followTarget(character.getWorldPosition());
 
@@ -65,9 +62,10 @@ function bootstrap() {
         move,
         camFwd,
         camRight,
-        input.isRunHeld(),
+        input.isSprintHeld(),
         input.isWalkHeld(),
-        input.isSprintHeld()
+        input.consumeJumpPressed(),
+        input.isJumpHeld()
       );
     },
     onRender: (rawDt) => {
@@ -80,7 +78,7 @@ function bootstrap() {
       gymScene.followTarget(pos);
       debugVisuals.update(character);
 
-      if (character.locomotion.speed > 0.25) {
+      if (character.locomotion.speed > 0.25 || !character.locomotion.isGrounded) {
         overlay.setActiveMoving(true);
       }
 
@@ -88,7 +86,7 @@ function bootstrap() {
     },
   });
 
-  // Expose internal dev handle for tuning & automated visual checks without cluttering UI
+  // Internal tuning/QA handle (no visible developer UI)
   window.__lab = {
     gymScene,
     character,
@@ -100,7 +98,6 @@ function bootstrap() {
 
   input.on('reset', resetAll);
 
-  // Responsive viewport resize
   const onResize = () => {
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -110,7 +107,6 @@ function bootstrap() {
   };
   window.addEventListener('resize', onResize);
 
-  // Start fixed-timestep loop
   loop.start();
 }
 
