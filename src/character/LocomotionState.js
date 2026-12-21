@@ -252,29 +252,48 @@ export class LocomotionState {
     this.modeTimer += dt;
     const p = this.parkour;
     const rawT = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
-    const e = smootherstep(rawT);
 
-    // Horizontal sweep cleanly over the barrier
-    this.position.x = lerp(p.startX, p.landX, e);
-    this.position.z = lerp(p.startZ, p.landZ, e);
+    // Multi-phase horizontal speed:
+    //  0.00-0.18 gather/plant | 0.18-0.72 steady athletic glide over bench | 0.72-1.00 land & carry momentum
+    let horizT;
+    if (rawT < 0.18) {
+      horizT = lerp(0.0, 0.14, smootherstep(rawT / 0.18));
+    } else if (rawT < 0.76) {
+      horizT = lerp(0.14, 0.84, (rawT - 0.18) / 0.58);
+    } else {
+      horizT = lerp(0.84, 1.0, smootherstep((rawT - 0.76) / 0.24));
+    }
 
-    // Smooth arc peaking just above the barrier top edge!
-    const peakY = p.topY + 0.14;
-    const baseY = lerp(p.startY, p.landY, e);
-    const arcLift = Math.sin(rawT * Math.PI);
-    this.position.y = lerp(baseY, peakY, arcLift * 0.88) + Math.max(0, peakY - baseY) * arcLift * 0.25;
+    this.position.x = lerp(p.startX, p.landX, horizT);
+    this.position.z = lerp(p.startZ, p.landZ, horizT);
+
+    // Vertical center-of-mass arc: subtle gather dip -> climb over bench -> peak clear -> soft drop to landing
+    const peakY = p.topY + 0.16;
+    const baseY = lerp(p.startY, p.landY, horizT);
+    let yOff = 0;
+    if (rawT < 0.16) {
+      yOff = -Math.sin((rawT / 0.16) * Math.PI) * 0.04;
+    } else if (rawT < 0.44) {
+      yOff = lerp(0, peakY - baseY, smootherstep((rawT - 0.16) / 0.28));
+    } else if (rawT < 0.62) {
+      yOff = peakY - baseY + Math.sin(((rawT - 0.44) / 0.18) * Math.PI) * 0.06;
+    } else if (rawT < 0.88) {
+      yOff = lerp(peakY - baseY, 0, smootherstep((rawT - 0.62) / 0.26));
+    }
+    this.position.y = baseY + yOff;
 
     const dirX = -p.nx;
     const dirZ = -p.nz;
-    this.velocity.x = dirX * p.exitSpeed;
-    this.velocity.z = dirZ * p.exitSpeed;
+    const carrySpeed = p.exitSpeed * lerp(0.75, 0.92, rawT);
+    this.velocity.x = dirX * carrySpeed;
+    this.velocity.z = dirZ * carrySpeed;
     this.velocity.y = 0;
-    this.speed = p.exitSpeed;
+    this.speed = carrySpeed;
     this.distanceToGround = Math.max(0, this.position.y - p.landY);
 
-    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.08, dt);
-    this.leanPitchSpring.step(0.32 * Math.sin(rawT * Math.PI), 0.08, dt);
-    this.leanRollSpring.step(p.handSide * 0.28 * Math.sin(rawT * Math.PI), 0.08, dt);
+    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.10, dt);
+    this.leanPitchSpring.step(0.18 * Math.sin(rawT * Math.PI), 0.10, dt);
+    this.leanRollSpring.step(0, 0.10, dt);
 
     if (rawT >= 1.0) {
       this.position.y = p.landY;
@@ -282,10 +301,10 @@ export class LocomotionState {
       this.groundHeight = p.landY;
       this.locoMode = 'cruise';
       this.modeTimer = 0;
-      this._parkourCooldown = 0.22;
+      this._parkourCooldown = 0.24;
       this.parkour = null;
       this.justLanded = true;
-      this.landImpactSpeed = 3.2;
+      this.landImpactSpeed = 3.6;
     }
     this._updateWeights();
   }
@@ -293,18 +312,47 @@ export class LocomotionState {
   _stepMantle(dt) {
     this.modeTimer += dt;
     const p = this.parkour;
-    const rawT = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
+    // Start straight at Beat 3 (pull-up heave) if flowing directly out of a wall climb
+    const rawT = p.startFromClimb
+      ? lerp(0.28, 1.0, clamp(this.modeTimer / Math.max(0.01, this.modeDuration * 0.72), 0, 1))
+      : clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
 
-    // Two-stage realistic pull-up: vertical rise first, then step FORWARD onto deck!
-    const upT = smootherstep(clamp(rawT / 0.68, 0, 1));
-    const fwdT = smootherstep(clamp((rawT - 0.36) / 0.64, 0, 1));
+    const hangY = Math.max(0.05, p.topY - 1.56);
+    const chestOverY = Math.max(hangY + 0.35, p.topY - 0.62);
+    const standStartY = p.topY;
 
-    const hangX = p.wallX + p.nx * 0.34;
-    const hangZ = p.wallZ + p.nz * 0.34;
+    const hangX = p.wallX + p.nx * 0.42;
+    const hangZ = p.wallZ + p.nz * 0.42;
+    const pressX = p.wallX + p.nx * 0.12;
+    const pressZ = p.wallZ + p.nz * 0.12;
 
-    this.position.x = lerp(lerp(p.startX, hangX, smootherstep(clamp(rawT / 0.32, 0, 1))), p.landX, fwdT);
-    this.position.z = lerp(lerp(p.startZ, hangZ, smootherstep(clamp(rawT / 0.32, 0, 1))), p.landZ, fwdT);
-    this.position.y = lerp(p.startY, p.topY, upT);
+    if (rawT < 0.16) {
+      const k = smootherstep(rawT / 0.16);
+      this.position.x = lerp(p.startX, hangX, k);
+      this.position.z = lerp(p.startZ, hangZ, k);
+      this.position.y = lerp(p.startY, hangY, k);
+    } else if (rawT < 0.32) {
+      const k = (rawT - 0.16) / 0.16;
+      const swing = Math.sin(k * Math.PI) * 0.09;
+      this.position.x = hangX - p.nx * swing;
+      this.position.z = hangZ - p.nz * swing;
+      this.position.y = hangY - Math.sin(k * Math.PI) * 0.04;
+    } else if (rawT < 0.62) {
+      const k = smootherstep((rawT - 0.32) / 0.30);
+      this.position.x = lerp(hangX, pressX, k * 0.55);
+      this.position.z = lerp(hangZ, pressZ, k * 0.55);
+      this.position.y = lerp(hangY, chestOverY, k);
+    } else if (rawT < 0.80) {
+      const k = smootherstep((rawT - 0.62) / 0.18);
+      this.position.x = lerp(lerp(hangX, pressX, 0.55), p.landX, k * 0.72);
+      this.position.z = lerp(lerp(hangZ, pressZ, 0.55), p.landZ, k * 0.72);
+      this.position.y = lerp(chestOverY, standStartY, k);
+    } else {
+      const k = smootherstep((rawT - 0.80) / 0.20);
+      this.position.x = lerp(lerp(lerp(hangX, pressX, 0.55), p.landX, 0.72), p.landX, k);
+      this.position.z = lerp(lerp(lerp(hangZ, pressZ, 0.55), p.landZ, 0.72), p.landZ, k);
+      this.position.y = standStartY;
+    }
 
     const dirX = -p.nx;
     const dirZ = -p.nz;
@@ -314,9 +362,9 @@ export class LocomotionState {
     this.speed = 0;
     this.distanceToGround = 0;
 
-    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.08, dt);
-    this.leanPitchSpring.step(lerp(0.32, 0.05, fwdT), 0.09, dt);
-    this.leanRollSpring.step(0, 0.1, dt);
+    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.10, dt);
+    this.leanPitchSpring.step(0, 0.12, dt);
+    this.leanRollSpring.step(0, 0.12, dt);
 
     if (rawT >= 1.0) {
       this.position.y = p.topY;
@@ -324,10 +372,10 @@ export class LocomotionState {
       this.isGrounded = true;
       this.locoMode = 'idle';
       this.modeTimer = 0;
-      this._parkourCooldown = 0.25;
+      this._parkourCooldown = 0.26;
       this.parkour = null;
       this.justLanded = true;
-      this.landImpactSpeed = 2.0;
+      this.landImpactSpeed = 1.6;
     }
     this._updateWeights();
   }
@@ -388,11 +436,12 @@ export class LocomotionState {
     this.velocity.y = this.climbVelY;
     this.distanceToGround = 0.05;
 
-    // Auto-mantle seamlessly when hands reach the top ledge!
-    if (this.position.y >= p.topY - 1.25 && rawMove.z >= 0) {
+    // Auto-mantle seamlessly right as hands grip the top ledge!
+    if (this.position.y >= p.topY - 1.54 && rawMove.z >= 0) {
       this._beginMantle({
         ...p,
         type: 'mantle',
+        startFromClimb: true,
         ledgeX: p.wallX - p.nx * 0.09,
         ledgeZ: p.wallZ - p.nz * 0.09,
         landX: p.wallX - p.nx * 0.56,
