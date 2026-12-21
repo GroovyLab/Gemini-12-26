@@ -1,17 +1,20 @@
 import * as THREE from 'three';
 
 /**
- * Clean untextured greybox obstacle course with solid collision,
- * per-point surface normal queries (for slope-conforming Foot IK),
- * and impact normal reporting (for systemic physics bump reactions).
+ * Greybox parkour & animation test course with:
+ * - Waist-high thin Vault Barriers (speed-vault right over with Space!)
+ * - Mid/high Mantle Blocks (grab ledge & pull up onto the deck!)
+ * - Tall Climbable Wall with subtle grip strips (hand-over-hand climb + auto-mantle at top!)
+ * - Stepped platforms & smooth sloped ramp
+ * - Exact surface height/normal, wall proximity, and parkour edge queries
  */
 export class LevelGeometry {
   constructor() {
     this.group = new THREE.Group();
     this.group.name = 'LevelGeometry';
 
-    this.boxes = []; // { minX, maxX, minZ, maxZ, height }
-    this.ramps = []; // { minX, maxX, minZ, maxZ, startH, endH, axis: '+z'|'-z'|'+x'|'-x' }
+    this.boxes = []; // { minX, maxX, minZ, maxZ, height, climbable }
+    this.ramps = []; // { minX, maxX, minZ, maxZ, startH, endH, axis, nx, ny, nz }
 
     this.matSide = new THREE.MeshStandardMaterial({
       color: 0x828891,
@@ -19,7 +22,7 @@ export class LevelGeometry {
       metalness: 0.02,
     });
     this.matTop = new THREE.MeshStandardMaterial({
-      color: 0x9aa0a8,
+      color: 0x9ca2aa,
       roughness: 0.78,
       metalness: 0.02,
     });
@@ -28,18 +31,32 @@ export class LevelGeometry {
       roughness: 0.88,
       metalness: 0.02,
     });
+    this.matVaultTop = new THREE.MeshStandardMaterial({
+      color: 0xb0b5bd,
+      roughness: 0.72,
+      metalness: 0.04,
+    });
+    this.matGrip = new THREE.MeshStandardMaterial({
+      color: 0x5c626b,
+      roughness: 0.9,
+      metalness: 0.05,
+    });
     this.matEdge = new THREE.LineBasicMaterial({
       color: 0x4b515a,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.44,
     });
 
     this._buildCourse();
   }
 
-  _addBox(cx, cz, width, depth, height, mat = this.matSide) {
+  _addBox(cx, cz, width, depth, height, opts = {}) {
+    const mat = opts.mat || this.matSide;
+    const topMat = opts.topMat || this.matTop;
+    const climbable = Boolean(opts.climbable);
+
     const geo = new THREE.BoxGeometry(width, height, depth);
-    const mats = [mat, mat, this.matTop, mat, mat, mat];
+    const mats = [mat, mat, topMat, mat, mat, mat];
     const mesh = new THREE.Mesh(geo, mats);
     mesh.position.set(cx, height * 0.5, cz);
     mesh.castShadow = true;
@@ -50,12 +67,35 @@ export class LevelGeometry {
     edges.position.copy(mesh.position);
     this.group.add(edges);
 
+    // Subtle horizontal recessed-look grip strips on climbable walls (no textures!)
+    if (climbable) {
+      const stripGeo = new THREE.BoxGeometry(width * 0.92, 0.055, depth + 0.035);
+      for (let y = 0.75; y < height - 0.35; y += 0.58) {
+        const strip = new THREE.Mesh(stripGeo, this.matGrip);
+        strip.position.set(cx, y, cz);
+        strip.receiveShadow = true;
+        this.group.add(strip);
+      }
+      // Crisp top coping trim reading as a grabbable ledge
+      const copingGeo = new THREE.BoxGeometry(width + 0.04, 0.08, depth + 0.04);
+      const coping = new THREE.Mesh(copingGeo, this.matVaultTop);
+      coping.position.set(cx, height - 0.04, cz);
+      coping.castShadow = true;
+      coping.receiveShadow = true;
+      this.group.add(coping);
+    }
+
     this.boxes.push({
       minX: cx - width * 0.5,
       maxX: cx + width * 0.5,
       minZ: cz - depth * 0.5,
       maxZ: cz + depth * 0.5,
       height,
+      width,
+      depth,
+      cx,
+      cz,
+      climbable,
     });
   }
 
@@ -102,20 +142,14 @@ export class LevelGeometry {
     edges.position.set(cx, 0, cz);
     this.group.add(edges);
 
-    // Precompute exact outward unit normal of ramp slope
     const slope = endH - startH;
     let nx = 0;
     let ny = 1;
     let nz = 0;
-    if (axis === '+z') {
-      nz = -slope / depth;
-    } else if (axis === '-z') {
-      nz = slope / depth;
-    } else if (axis === '+x') {
-      nx = -slope / width;
-    } else {
-      nx = slope / width;
-    }
+    if (axis === '+z') nz = -slope / depth;
+    else if (axis === '-z') nz = slope / depth;
+    else if (axis === '+x') nx = -slope / width;
+    else nx = slope / width;
     const nLen = Math.hypot(nx, ny, nz) || 1;
 
     this.ramps.push({
@@ -133,27 +167,28 @@ export class LevelGeometry {
   }
 
   _buildCourse() {
-    // 1. Stepped jump pyramid directly ahead of spawn (+Z)
-    this._addBox(0, 5.4, 3.6, 2.2, 0.50);
-    this._addBox(0, 8.0, 3.6, 2.4, 1.00, this.matAccent);
-    this._addBox(0, 10.9, 3.8, 2.8, 1.55);
-    this._addBox(0, 14.3, 3.8, 3.2, 1.00, this.matAccent);
+    // 1. Center Parkour Flow Lane (straight ahead from spawn!):
+    //    Vault Barrier (0.98m thin) -> Mantle Block (1.85m) -> Tall Climbable Wall (3.8m)
+    this._addBox(0, 4.6, 3.6, 0.56, 0.98, { mat: this.matAccent, topMat: this.matVaultTop });
+    this._addBox(0, 9.2, 3.8, 2.5, 1.82, { mat: this.matSide, topMat: this.matVaultTop, climbable: false });
+    this._addBox(0, 15.2, 5.0, 2.8, 3.85, { mat: this.matAccent, topMat: this.matVaultTop, climbable: true });
 
-    // 2. Left-side quick low blocks & gap jump challenge
-    this._addBox(4.8, 5.2, 2.2, 2.2, 0.65);
-    this._addBox(5.2, 9.2, 2.8, 2.8, 1.15, this.matAccent);
-    this._addBox(5.2, 14.6, 2.8, 2.8, 1.15);
-    this._addBox(5.2, 18.2, 2.6, 2.6, 1.95, this.matAccent);
+    // 2. Left-side stepped blocks & speed-vault hurdles (+X is left facing +Z)
+    this._addBox(4.8, 4.6, 2.8, 2.0, 0.50);
+    this._addBox(4.8, 7.2, 2.8, 2.2, 1.02, { mat: this.matAccent });
+    this._addBox(4.8, 10.1, 3.0, 2.4, 1.58);
+    // Low side hurdle for rapid run-vault combos
+    this._addBox(4.8, 14.0, 3.2, 0.52, 0.88, { mat: this.matAccent, topMat: this.matVaultTop });
 
-    // 3. Right-side ramp leading up to a raised overlook deck
-    this._addRamp(-5.2, 6.8, 2.8, 5.4, 0.0, 1.45, '+z');
-    this._addBox(-5.2, 11.2, 3.0, 3.4, 1.45, this.matAccent);
-    this._addBox(-8.6, 11.2, 2.2, 2.2, 0.78);
+    // 3. Right-side smooth sloped ramp & overlook deck (-X is right facing +Z)
+    this._addRamp(-5.4, 6.8, 2.9, 5.6, 0.0, 1.48, '+z');
+    this._addBox(-5.4, 11.4, 3.1, 3.6, 1.48, { mat: this.matAccent });
+    // Connect overlook toward a side climbable pillar
+    this._addBox(-9.0, 11.4, 2.4, 2.4, 2.75, { mat: this.matSide, topMat: this.matVaultTop, climbable: true });
 
-    // 4. Low quick-hop hurdles & a tall sprint-bump wall to test systemic bump reactions!
-    this._addBox(3.4, 2.2, 1.6, 0.9, 0.42, this.matAccent);
-    this._addBox(-3.2, 2.2, 1.6, 1.0, 0.55);
-    this._addBox(-8.8, 3.5, 1.4, 3.8, 2.2, this.matSide);
+    // 4. Close quick-vault & bump walls near origin
+    this._addBox(3.8, 2.0, 2.2, 0.5, 0.90, { mat: this.matAccent, topMat: this.matVaultTop });
+    this._addBox(-8.6, 3.8, 1.4, 3.8, 3.1, { mat: this.matSide, topMat: this.matVaultTop, climbable: true });
   }
 
   _rampHeightAt(ramp, x, z) {
@@ -168,10 +203,6 @@ export class LevelGeometry {
     return ramp.startH + (ramp.endH - ramp.startH) * t;
   }
 
-  /**
-   * Returns highest walkable surface height and unit normal under (x, z).
-   * Enables slope-conforming Foot IK on ramps, curbs, and platforms.
-   */
   getGroundInfoAt(x, z, refY = 0, stepTolerance = 0.34, pad = 0.0) {
     let bestH = 0;
     let nx = 0;
@@ -212,10 +243,120 @@ export class LevelGeometry {
   }
 
   /**
-   * Resolves horizontal wall collisions and returns aggregate collision impact
-   * normal & penetration depth so the physics impulse reaction layer can brace/stumble.
+   * Detects the nearest climbable/vaultable/mantleable obstacle face ahead of the character.
+   * Returns { type: 'vault' | 'mantle' | 'climb', box, nx, nz, wallX, wallZ, topY,
+   *           ledgeX, ledgeZ, landX, landZ, dist, relHeight } or null.
    */
-  resolveHorizontalCollisions(pos, radius = 0.34, stepTolerance = 0.30) {
+  findParkourTarget(pos, dirX, dirZ, maxDist = 1.15) {
+    let best = null;
+    let bestDist = maxDist;
+
+    for (let i = 0; i < this.boxes.length; i++) {
+      const b = this.boxes[i];
+      const relH = b.height - pos.y;
+      if (relH < 0.55) continue;
+
+      // Nearest point on box footprint to character center
+      const cx = Math.max(b.minX, Math.min(pos.x, b.maxX));
+      const cz = Math.max(b.minZ, Math.min(pos.z, b.maxZ));
+      const dx = pos.x - cx;
+      const dz = pos.z - cz;
+      const dist = Math.hypot(dx, dz);
+
+      if (dist > bestDist || dist < 1e-4) continue;
+
+      // Determine cardinal outward normal of the approached face
+      let nx = 0;
+      let nz = 0;
+      if (Math.abs(dx) >= Math.abs(dz)) {
+        nx = dx > 0 ? 1 : -1;
+      } else {
+        nz = dz > 0 ? 1 : -1;
+      }
+
+      // Ensure character is facing roughly INTO this wall face
+      const facingDot = -(dirX * nx + dirZ * nz);
+      if (facingDot < 0.42) continue;
+
+      // Compute exact ledge entry point & landing/far side point
+      const depthAlongNormal = nx !== 0 ? b.width : b.depth;
+      const wallX = nx !== 0 ? (nx > 0 ? b.maxX : b.minX) : cx;
+      const wallZ = nz !== 0 ? (nz > 0 ? b.maxZ : b.minZ) : cz;
+
+      let type;
+      let landX;
+      let landZ;
+      let landY = b.height;
+
+      if (relH <= 1.28 && depthAlongNormal <= 1.1) {
+        // Thin waist-high barrier -> Speed Vault cleanly OVER to the far side!
+        type = 'vault';
+        const clearDist = depthAlongNormal + 0.72;
+        landX = wallX - nx * clearDist;
+        landZ = wallZ - nz * clearDist;
+        landY = this.getGroundHeightAt(landX, landZ, b.height, 0.35, 0.05);
+      } else if (relH <= 2.30) {
+        // Mid/high block -> Ledge Mantle up ONTO top surface!
+        type = 'mantle';
+        landX = wallX - nx * 0.52;
+        landZ = wallZ - nz * 0.52;
+        landY = b.height;
+      } else {
+        // Tall wall -> Grab & Climb UP hand-over-hand!
+        type = 'climb';
+        landX = wallX - nx * 0.52;
+        landZ = wallZ - nz * 0.52;
+        landY = b.height;
+      }
+
+      bestDist = dist;
+      best = {
+        type,
+        box: b,
+        nx,
+        nz,
+        wallX,
+        wallZ,
+        ledgeX: wallX - nx * 0.09,
+        ledgeZ: wallZ - nz * 0.09,
+        topY: b.height,
+        landX,
+        landY,
+        landZ,
+        dist,
+        relHeight: relH,
+      };
+    }
+
+    return best;
+  }
+
+  /**
+   * Returns nearest vertical wall surface within `radius` (for wall-brush arm tuck
+   * preventing hands/arms from clipping into solid walls when sliding close).
+   */
+  getWallProximity(pos, radius = 0.72) {
+    let bestDist = radius;
+    let found = null;
+    const minWallY = pos.y + 0.55;
+
+    for (let i = 0; i < this.boxes.length; i++) {
+      const b = this.boxes[i];
+      if (b.height <= minWallY) continue;
+      const cx = Math.max(b.minX, Math.min(pos.x, b.maxX));
+      const cz = Math.max(b.minZ, Math.min(pos.z, b.maxZ));
+      const dx = pos.x - cx;
+      const dz = pos.z - cz;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 1e-4 && dist < bestDist) {
+        bestDist = dist;
+        found = { dist, nx: dx / dist, nz: dz / dist };
+      }
+    }
+    return found;
+  }
+
+  resolveHorizontalCollisions(pos, radius = 0.38, stepTolerance = 0.30) {
     const maxStepY = pos.y + stepTolerance;
     let hit = false;
     let hitNx = 0;

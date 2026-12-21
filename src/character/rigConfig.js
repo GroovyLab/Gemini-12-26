@@ -80,7 +80,17 @@ export const LOCOMOTION_CONFIG = {
   jumpBufferTime: 0.13,
   stepUpTolerance: 0.30,
   airLedgeForgiveness: 0.24,
-  collisionRadius: 0.34,
+  collisionRadius: 0.40,
+
+  // Parkour Vault, Mantle & Wall Climb timings/speeds
+  vaultDuration: 0.42,
+  mantleDuration: 0.56,
+  climbUpSpeed: 2.35,
+  climbDownSpeed: 2.0,
+  climbShimmySpeed: 1.85,
+  wallStandOff: 0.42,
+  wallJumpBackSpeed: 4.8,
+  wallJumpUpSpeed: 6.8,
 
   // Momentum lean & banking
   forwardLeanPerAccel: 0.024,

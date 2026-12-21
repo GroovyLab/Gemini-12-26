@@ -5,16 +5,17 @@ import {
   deltaAngle,
   expDamp,
   lerp,
+  smootherstep,
   smoothstep,
 } from '../core/springs.js';
 import { LOCOMOTION_CONFIG } from './rigConfig.js';
 
 /**
- * Velocity-driven locomotion controller inspired by grounded AAA movement:
- * - Dedicated transition states: idle | start | cruise | stop | pivot | air
- * - Snappy initial startup (never sluggish indoors) vs heavy sprint inertia
- * - Real angular anticipation vector (head & chest lead hip rotation)
- * - Systemic collision impact normal reporting for dynamic physics reactions
+ * Grounded 3D locomotion & parkour controller:
+ * - Modes: idle | start | cruise | stop | pivot | air | vault | mantle | climb
+ * - Asymmetric inertia (snappy indoor start, heavy sprint momentum/stops)
+ * - Automatic context-sensitive Vault / Mantle / Wall-Climb on Space
+ * - Wall proximity tracking (tucks arms cleanly when brushing walls)
  */
 export class LocomotionState {
   constructor() {
@@ -34,16 +35,26 @@ export class LocomotionState {
     this.jumpBufferTimer = 0;
     this.airTime = 0;
 
-    // Transition state machine ('idle' | 'start' | 'cruise' | 'stop' | 'pivot' | 'air')
+    // Transition & Parkour state machine
     this.locoMode = 'idle';
     this.modeTimer = 0;
     this.modeDuration = 0;
-    this.modeIntensity = 0; // 0..1 normalized strength of start/stop/pivot
-    this.stopFootSide = 1;  // +1 left leading, -1 right leading (set by GaitAnimator)
+    this.modeIntensity = 0;
+    this.stopFootSide = 1;
     this.pivotTargetYaw = 0;
     this.pivotTurnSign = 1;
     this._pivotCooldown = 0;
     this._startupBoostTimer = 0;
+    this._parkourCooldown = 0;
+
+    // Active parkour state data (used by GaitAnimator for exact hand/foot IK!)
+    this.parkour = null; // { type, box, nx, nz, topY, ledgeX, ledgeZ, startX, startY, startZ, landX, landY, landZ, handSide, exitSpeed }
+    this.climbPhase = 0;
+    this.climbVelY = 0;
+    this.climbVelSide = 0;
+
+    // Wall proximity for arm brush / anti-clipping
+    this.wallProx = { weight: 0, nx: 0, nz: 0 };
 
     // One-shot events consumed by GaitAnimator, FootDust, and FollowCamera
     this.justJumped = false;
@@ -52,14 +63,18 @@ export class LocomotionState {
     this.justStarted = false;
     this.justStopped = false;
     this.justPivoted = false;
-    this.bumpEvent = null; // { strength, localX, localZ, worldX, worldY, worldZ, nx, nz }
+    this.justVaulted = false;
+    this.justMantled = false;
+    this.justGrabbedWall = false;
+    this.bumpEvent = null;
     this._bumpCooldown = 0;
     this._inWallContact = false;
+    this._nextVaultHand = 1;
 
     // Orientation & anticipation lead
     this.yawSpring = new SpringAngle(0);
     this.yawRate = 0;
-    this.headLeadYaw = 0; // Target yaw delta relative to hips (head leads!)
+    this.headLeadYaw = 0;
     this.chestLeadYaw = 0;
 
     // Smoothed scalar motion state
@@ -69,15 +84,11 @@ export class LocomotionState {
     this.forwardAccel = 0;
     this.lateralAccel = 0;
 
-    // Inertial lean & banking springs
     this.leanPitchSpring = new SpringScalar(0);
     this.leanRollSpring = new SpringScalar(0);
-
-    // Input ramps
     this.inputXSpring = new SpringScalar(0);
     this.inputZSpring = new SpringScalar(0);
 
-    // Continuous gait blend weights
     this.idleWeight = 1;
     this.walkWeight = 0;
     this.runWeight = 0;
@@ -121,6 +132,12 @@ export class LocomotionState {
     this.pivotTurnSign = 1;
     this._pivotCooldown = 0;
     this._startupBoostTimer = 0;
+    this._parkourCooldown = 0;
+    this.parkour = null;
+    this.climbPhase = 0;
+    this.climbVelY = 0;
+    this.climbVelSide = 0;
+    this.wallProx.weight = 0;
 
     this.justJumped = false;
     this.justLanded = false;
@@ -128,8 +145,12 @@ export class LocomotionState {
     this.justStarted = false;
     this.justStopped = false;
     this.justPivoted = false;
+    this.justVaulted = false;
+    this.justMantled = false;
+    this.justGrabbedWall = false;
     this.bumpEvent = null;
     this._bumpCooldown = 0;
+    this._inWallContact = false;
 
     this.yawSpring.reset(0);
     this.headLeadYaw = 0;
@@ -158,63 +179,263 @@ export class LocomotionState {
     return c.runSpeed * this.speedMultiplier;
   }
 
+  _beginVault(target) {
+    const handSide = this._nextVaultHand;
+    this._nextVaultHand = -this._nextVaultHand;
+    const exitSpeed = Math.max(4.6, this.speed);
+    this.parkour = {
+      ...target,
+      startX: this.position.x,
+      startY: this.position.y,
+      startZ: this.position.z,
+      handSide,
+      exitSpeed,
+    };
+    this.locoMode = 'vault';
+    this.modeTimer = 0;
+    this.modeDuration = LOCOMOTION_CONFIG.vaultDuration;
+    this.isGrounded = false;
+    this.velocity.y = 0;
+    this.jumpBufferTimer = 0;
+    this.coyoteTimer = 0;
+    this.justVaulted = true;
+    // Align facing smoothly straight over the obstacle
+    this.yawSpring.step(Math.atan2(-target.nx, -target.nz), 0.04, 0.016);
+  }
+
+  _beginMantle(target) {
+    this.parkour = {
+      ...target,
+      startX: this.position.x,
+      startY: this.position.y,
+      startZ: this.position.z,
+      handSide: 1,
+    };
+    this.locoMode = 'mantle';
+    this.modeTimer = 0;
+    this.modeDuration = LOCOMOTION_CONFIG.mantleDuration;
+    this.isGrounded = false;
+    this.velocity.x = 0;
+    this.velocity.y = 0;
+    this.velocity.z = 0;
+    this.jumpBufferTimer = 0;
+    this.coyoteTimer = 0;
+    this.justMantled = true;
+  }
+
+  _beginClimb(target) {
+    const c = LOCOMOTION_CONFIG;
+    this.parkour = {
+      ...target,
+      startX: this.position.x,
+      startY: this.position.y,
+      startZ: this.position.z,
+    };
+    // Snap smoothly onto wall stand-off distance facing INTO the wall
+    this.position.x = target.wallX + target.nx * c.wallStandOff;
+    this.position.z = target.wallZ + target.nz * c.wallStandOff;
+    this.position.y = Math.max(0.18, this.position.y);
+    this.locoMode = 'climb';
+    this.modeTimer = 0;
+    this.climbVelY = 0;
+    this.climbVelSide = 0;
+    this.isGrounded = false;
+    this.velocity.x = 0;
+    this.velocity.y = 0;
+    this.velocity.z = 0;
+    this.jumpBufferTimer = 0;
+    this.coyoteTimer = 0;
+    this.justGrabbedWall = true;
+  }
+
+  _stepVault(dt) {
+    this.modeTimer += dt;
+    const p = this.parkour;
+    const rawT = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
+    const e = smootherstep(rawT);
+
+    // Horizontal sweep cleanly over the barrier
+    this.position.x = lerp(p.startX, p.landX, e);
+    this.position.z = lerp(p.startZ, p.landZ, e);
+
+    // Smooth arc peaking just above the barrier top edge!
+    const peakY = p.topY + 0.14;
+    const baseY = lerp(p.startY, p.landY, e);
+    const arcLift = Math.sin(rawT * Math.PI);
+    this.position.y = lerp(baseY, peakY, arcLift * 0.88) + Math.max(0, peakY - baseY) * arcLift * 0.25;
+
+    const dirX = -p.nx;
+    const dirZ = -p.nz;
+    this.velocity.x = dirX * p.exitSpeed;
+    this.velocity.z = dirZ * p.exitSpeed;
+    this.velocity.y = 0;
+    this.speed = p.exitSpeed;
+    this.distanceToGround = Math.max(0, this.position.y - p.landY);
+
+    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.08, dt);
+    this.leanPitchSpring.step(0.32 * Math.sin(rawT * Math.PI), 0.08, dt);
+    this.leanRollSpring.step(p.handSide * 0.28 * Math.sin(rawT * Math.PI), 0.08, dt);
+
+    if (rawT >= 1.0) {
+      this.position.y = p.landY;
+      this.isGrounded = true;
+      this.groundHeight = p.landY;
+      this.locoMode = 'cruise';
+      this.modeTimer = 0;
+      this._parkourCooldown = 0.22;
+      this.parkour = null;
+      this.justLanded = true;
+      this.landImpactSpeed = 3.2;
+    }
+    this._updateWeights();
+  }
+
+  _stepMantle(dt) {
+    this.modeTimer += dt;
+    const p = this.parkour;
+    const rawT = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
+
+    // Two-stage realistic pull-up: vertical rise first, then step FORWARD onto deck!
+    const upT = smootherstep(clamp(rawT / 0.68, 0, 1));
+    const fwdT = smootherstep(clamp((rawT - 0.36) / 0.64, 0, 1));
+
+    const hangX = p.wallX + p.nx * 0.34;
+    const hangZ = p.wallZ + p.nz * 0.34;
+
+    this.position.x = lerp(lerp(p.startX, hangX, smootherstep(clamp(rawT / 0.32, 0, 1))), p.landX, fwdT);
+    this.position.z = lerp(lerp(p.startZ, hangZ, smootherstep(clamp(rawT / 0.32, 0, 1))), p.landZ, fwdT);
+    this.position.y = lerp(p.startY, p.topY, upT);
+
+    const dirX = -p.nx;
+    const dirZ = -p.nz;
+    this.velocity.x = 0;
+    this.velocity.z = 0;
+    this.velocity.y = 0;
+    this.speed = 0;
+    this.distanceToGround = 0;
+
+    this.yawSpring.step(Math.atan2(dirX, dirZ), 0.08, dt);
+    this.leanPitchSpring.step(lerp(0.32, 0.05, fwdT), 0.09, dt);
+    this.leanRollSpring.step(0, 0.1, dt);
+
+    if (rawT >= 1.0) {
+      this.position.y = p.topY;
+      this.groundHeight = p.topY;
+      this.isGrounded = true;
+      this.locoMode = 'idle';
+      this.modeTimer = 0;
+      this._parkourCooldown = 0.25;
+      this.parkour = null;
+      this.justLanded = true;
+      this.landImpactSpeed = 2.0;
+    }
+    this._updateWeights();
+  }
+
+  _stepClimb(dt, rawMove, jumpPressed, level) {
+    const c = LOCOMOTION_CONFIG;
+    const p = this.parkour;
+    const b = p.box;
+
+    // Facing straight INTO the wall
+    const intoWallYaw = Math.atan2(-p.nx, -p.nz);
+    this.yawSpring.step(intoWallYaw, 0.08, dt);
+    this.leanPitchSpring.step(-0.06, 0.1, dt);
+    this.leanRollSpring.step(0, 0.1, dt);
+
+    // Wall-jump back off on Space!
+    if (jumpPressed) {
+      this.velocity.x = p.nx * c.wallJumpBackSpeed;
+      this.velocity.z = p.nz * c.wallJumpBackSpeed;
+      this.velocity.y = c.wallJumpUpSpeed;
+      this.isGrounded = false;
+      this.locoMode = 'air';
+      this.modeTimer = 0;
+      this._parkourCooldown = 0.36;
+      this.parkour = null;
+      this.justJumped = true;
+      this._updateWeights();
+      return;
+    }
+
+    // Climb UP/DOWN (`W`/`S`) and shimmy LEFT/RIGHT (`A`/`D`) along wall face!
+    const targetVy = rawMove.z > 0.1 ? c.climbUpSpeed : rawMove.z < -0.1 ? -c.climbDownSpeed : 0;
+    // Wall right vector when facing (-nx, -nz) is cross(forward, up) = (nz, -nx)
+    const wallRightX = p.nz;
+    const wallRightZ = -p.nx;
+    const targetSide = rawMove.x * c.climbShimmySpeed;
+
+    this.climbVelY = expDamp(this.climbVelY, targetVy, 16, dt);
+    this.climbVelSide = expDamp(this.climbVelSide, targetSide, 16, dt);
+
+    this.position.y += this.climbVelY * dt;
+    this.position.x = p.wallX + p.nx * c.wallStandOff + (this.position.x - (p.wallX + p.nx * c.wallStandOff)) + wallRightX * this.climbVelSide * dt;
+    this.position.z = p.wallZ + p.nz * c.wallStandOff + (this.position.z - (p.wallZ + p.nz * c.wallStandOff)) + wallRightZ * this.climbVelSide * dt;
+
+    // Keep character within wall horizontal span (0.45m margin from corners)
+    if (p.nz !== 0) {
+      this.position.x = clamp(this.position.x, b.minX + 0.42, b.maxX - 0.42);
+    } else {
+      this.position.z = clamp(this.position.z, b.minZ + 0.42, b.maxZ - 0.42);
+    }
+
+    // Advance climb cycle proportional to actual movement (zero sliding when holding still!)
+    const climbSpeed = Math.hypot(this.climbVelY, this.climbVelSide);
+    this.climbPhase = (this.climbPhase + climbSpeed * dt * 0.92) % 1;
+    this.speed = climbSpeed;
+    this.velocity.x = wallRightX * this.climbVelSide;
+    this.velocity.z = wallRightZ * this.climbVelSide;
+    this.velocity.y = this.climbVelY;
+    this.distanceToGround = 0.05;
+
+    // Auto-mantle seamlessly when hands reach the top ledge!
+    if (this.position.y >= p.topY - 1.25 && rawMove.z >= 0) {
+      this._beginMantle({
+        ...p,
+        type: 'mantle',
+        ledgeX: p.wallX - p.nx * 0.09,
+        ledgeZ: p.wallZ - p.nz * 0.09,
+        landX: p.wallX - p.nx * 0.56,
+        landZ: p.wallZ - p.nz * 0.56,
+        landY: p.topY,
+      });
+      return;
+    }
+
+    // Drop off cleanly when climbing all the way back down to the floor
+    const floorY = level ? level.getGroundHeightAt(this.position.x, this.position.z, 0.25, 0.3, 0) : 0;
+    if (this.position.y <= floorY + 0.05 && rawMove.z < -0.1) {
+      this.position.y = floorY;
+      this.groundHeight = floorY;
+      this.isGrounded = true;
+      this.locoMode = 'idle';
+      this.modeTimer = 0;
+      this._parkourCooldown = 0.2;
+      this.parkour = null;
+    }
+
+    this._updateWeights();
+  }
+
   _getAutoInput(dt) {
     this.autoTime += dt;
     const t = this.autoTime;
     if (this.autoPattern === 'walkLoop') {
       const ang = t * 0.55;
-      return {
-        dirX: Math.cos(ang),
-        dirZ: -Math.sin(ang),
-        mag: 1,
-        targetSpeed: LOCOMOTION_CONFIG.walkSpeed * this.speedMultiplier,
-      };
+      return { dirX: Math.cos(ang), dirZ: -Math.sin(ang), mag: 1, targetSpeed: LOCOMOTION_CONFIG.walkSpeed * this.speedMultiplier };
     }
     if (this.autoPattern === 'runLoop') {
       const ang = t * 0.92;
-      return {
-        dirX: Math.cos(ang),
-        dirZ: -Math.sin(ang),
-        mag: 1,
-        targetSpeed: LOCOMOTION_CONFIG.runSpeed * this.speedMultiplier,
-      };
+      return { dirX: Math.cos(ang), dirZ: -Math.sin(ang), mag: 1, targetSpeed: LOCOMOTION_CONFIG.runSpeed * this.speedMultiplier };
     }
     if (this.autoPattern === 'sprintLoop') {
       const ang = t * 1.05;
-      return {
-        dirX: Math.cos(ang),
-        dirZ: -Math.sin(ang),
-        mag: 1,
-        targetSpeed: LOCOMOTION_CONFIG.sprintSpeed * this.speedMultiplier,
-      };
-    }
-    if (this.autoPattern === 'figure8') {
-      const omega = 0.65;
-      const a = 5.5;
-      const vx = a * omega * Math.cos(omega * t);
-      const vz = a * omega * Math.cos(2 * omega * t) * 1.15;
-      const len = Math.hypot(vx, vz) || 1;
-      return {
-        dirX: vx / len,
-        dirZ: vz / len,
-        mag: 1,
-        targetSpeed: LOCOMOTION_CONFIG.runSpeed * this.speedMultiplier,
-      };
+      return { dirX: Math.cos(ang), dirZ: -Math.sin(ang), mag: 1, targetSpeed: LOCOMOTION_CONFIG.sprintSpeed * this.speedMultiplier };
     }
     return null;
   }
 
-  step(
-    dt,
-    rawMove,
-    camForward,
-    camRight,
-    isSprintHeld,
-    isWalkHeld,
-    jumpPressed,
-    isJumpHeld,
-    level
-  ) {
+  step(dt, rawMove, camForward, camRight, isSprintHeld, isWalkHeld, jumpPressed, isJumpHeld, level) {
     const c = LOCOMOTION_CONFIG;
     this.justJumped = false;
     this.justLanded = false;
@@ -222,23 +443,35 @@ export class LocomotionState {
     this.justStarted = false;
     this.justStopped = false;
     this.justPivoted = false;
+    this.justVaulted = false;
+    this.justMantled = false;
+    this.justGrabbedWall = false;
     this.bumpEvent = null;
 
     this._pivotCooldown = Math.max(0, this._pivotCooldown - dt);
     this._bumpCooldown = Math.max(0, this._bumpCooldown - dt);
     this._startupBoostTimer = Math.max(0, this._startupBoostTimer - dt);
+    this._parkourCooldown = Math.max(0, this._parkourCooldown - dt);
 
-    if (jumpPressed) {
-      this.jumpBufferTimer = c.jumpBufferTime;
-    } else {
-      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+    // Handle active scripted parkour modes first!
+    if (this.locoMode === 'vault') {
+      this._stepVault(dt);
+      return;
+    }
+    if (this.locoMode === 'mantle') {
+      this._stepMantle(dt);
+      return;
+    }
+    if (this.locoMode === 'climb') {
+      this._stepClimb(dt, rawMove, jumpPressed, level);
+      return;
     }
 
-    if (this.isGrounded) {
-      this.coyoteTimer = c.coyoteTime;
-    } else {
-      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
-    }
+    if (jumpPressed) this.jumpBufferTimer = c.jumpBufferTime;
+    else this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+
+    if (this.isGrounded) this.coyoteTimer = c.coyoteTime;
+    else this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
 
     let worldDirX = 0;
     let worldDirZ = 0;
@@ -252,9 +485,7 @@ export class LocomotionState {
       mag = auto.mag;
       targetSpeed = auto.targetSpeed;
     } else {
-      if (this.autoPattern !== 'manual' && rawMove.magnitude >= 0.05) {
-        this.autoPattern = 'manual';
-      }
+      if (this.autoPattern !== 'manual' && rawMove.magnitude >= 0.05) this.autoPattern = 'manual';
       worldDirX = camRight.x * rawMove.x + camForward.x * rawMove.z;
       worldDirZ = camRight.z * rawMove.x + camForward.z * rawMove.z;
       const len = Math.hypot(worldDirX, worldDirZ);
@@ -276,10 +507,40 @@ export class LocomotionState {
     this.inputDir.x = sMag > 1e-4 ? sx / sMag : 0;
     this.inputDir.z = sMag > 1e-4 ? sz / sMag : 0;
 
-    // ------------------------------------------------------------------
-    // Transition State Machine (Start-Run, Stop-Run, 180° Plant-and-Cut)
-    // ------------------------------------------------------------------
     const curYaw = this.yawSpring.value;
+    const probeX = mag > 0.15 ? worldDirX : Math.sin(curYaw);
+    const probeZ = mag > 0.15 ? worldDirZ : Math.cos(curYaw);
+
+    // ------------------------------------------------------------------
+    // Context-sensitive Parkour Check:
+    //  - Space near a vault barrier / mantle block / climb wall
+    //  - OR airborne jump pressing forward into a mantle ledge / climbable wall!
+    // ------------------------------------------------------------------
+    if (level && this._parkourCooldown <= 0) {
+      const wantsParkour = this.jumpBufferTimer > 0;
+      const airAutoGrab = !this.isGrounded && mag > 0.25 && this.velocity.y < 3.5;
+      if (wantsParkour || airAutoGrab) {
+        const target = level.findParkourTarget(this.position, probeX, probeZ, wantsParkour ? 1.32 : 0.78);
+        if (target) {
+          if (target.type === 'vault' && wantsParkour) {
+            this._beginVault(target);
+            return;
+          }
+          if (target.type === 'mantle' && (wantsParkour || airAutoGrab) && this.velocity.y < 2.6) {
+            this._beginMantle(target);
+            return;
+          }
+          if (target.type === 'climb' && (wantsParkour || (airAutoGrab && target.box.climbable))) {
+            this._beginClimb(target);
+            return;
+          }
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Ground Transition State Machine (Start, Stop L/R, 180° Pivot)
+    // ------------------------------------------------------------------
     const desiredYaw = mag > 0.12 ? Math.atan2(worldDirX, worldDirZ) : curYaw;
     const rawHeadingDiff = mag > 0.12 ? deltaAngle(curYaw, desiredYaw) : 0;
     const absHeadingDiff = Math.abs(rawHeadingDiff);
@@ -288,7 +549,6 @@ export class LocomotionState {
       this.locoMode = 'air';
       this.modeTimer += dt;
     } else {
-      // Trigger Start-Run burst from Idle (instant snappy impulse!)
       if ((this.locoMode === 'idle' || this.locoMode === 'stop') && mag > 0.2 && this.speed < 2.2) {
         this.locoMode = 'start';
         this.modeTimer = 0;
@@ -296,9 +556,7 @@ export class LocomotionState {
         this.modeIntensity = clamp(targetSpeed / c.sprintSpeed, 0.35, 1.0);
         this._startupBoostTimer = 0.17;
         this.justStarted = true;
-      }
-      // Trigger 180° Plant-and-Cut Pivot on sharp reversal at speed
-      else if (
+      } else if (
         this.locoMode !== 'pivot' &&
         this._pivotCooldown <= 0 &&
         mag > 0.25 &&
@@ -313,9 +571,7 @@ export class LocomotionState {
         this.pivotTurnSign = rawHeadingDiff >= 0 ? 1 : -1;
         this._pivotCooldown = c.pivotCooldown;
         this.justPivoted = true;
-      }
-      // Trigger Multi-Step Hard Stop when releasing input from run/sprint
-      else if (
+      } else if (
         (this.locoMode === 'cruise' || this.locoMode === 'start') &&
         mag < 0.08 &&
         this.speed > c.stopTriggerSpeed
@@ -329,7 +585,6 @@ export class LocomotionState {
 
       this.modeTimer += dt;
 
-      // Natural state exits
       if (this.locoMode === 'start' && this.modeTimer >= this.modeDuration) {
         this.locoMode = mag > 0.08 ? 'cruise' : 'idle';
         this.modeTimer = 0;
@@ -355,11 +610,9 @@ export class LocomotionState {
       }
     }
 
-    // Desired velocity (braked sharply during Pivot plant phase!)
     let alignScale = 1.0;
     if (this.isGrounded && this.locoMode === 'pivot') {
       const p = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
-      // Plant/brake in first 45%, then explode into the new direction!
       alignScale = p < 0.45 ? lerp(0.18, 0.35, p / 0.45) : lerp(0.35, 1.0, (p - 0.45) / 0.55);
     } else if (this.isGrounded && sMag > 0.15 && this.speed > 1.2) {
       const fwdX = Math.sin(curYaw);
@@ -371,27 +624,14 @@ export class LocomotionState {
     this.desiredVel.x = this.inputDir.x * sMag * targetSpeed * alignScale;
     this.desiredVel.z = this.inputDir.z * sMag * targetSpeed * alignScale;
 
-    // Asymmetric inertia: snappy startup indoors, heavy momentum at sprint/stop!
     const desiredSpeed = Math.hypot(this.desiredVel.x, this.desiredVel.z);
     const isAccelerating = desiredSpeed > this.speed;
     let smoothTime;
-    if (!this.isGrounded) {
-      smoothTime = c.airAccelSmoothTime;
-    } else if (this.locoMode === 'pivot') {
-      smoothTime = c.pivotDecelSmoothTime;
-    } else if (this._startupBoostTimer > 0 && isAccelerating) {
-      smoothTime = c.startupAccelSmoothTime;
-    } else if (isAccelerating) {
-      smoothTime = desiredSpeed > 6.2 ? c.sprintAccelSmoothTime : c.accelSmoothTime;
-    } else {
-      // Heavy multi-step deceleration from sprint, crisp quick stop from walk
-      smoothTime =
-        this.speed > 6.0
-          ? c.sprintDecelSmoothTime
-          : this.speed > 2.6
-            ? c.runDecelSmoothTime
-            : c.walkDecelSmoothTime;
-    }
+    if (!this.isGrounded) smoothTime = c.airAccelSmoothTime;
+    else if (this.locoMode === 'pivot') smoothTime = c.pivotDecelSmoothTime;
+    else if (this._startupBoostTimer > 0 && isAccelerating) smoothTime = c.startupAccelSmoothTime;
+    else if (isAccelerating) smoothTime = desiredSpeed > 6.2 ? c.sprintAccelSmoothTime : c.accelSmoothTime;
+    else smoothTime = this.speed > 6.0 ? c.sprintDecelSmoothTime : this.speed > 2.6 ? c.runDecelSmoothTime : c.walkDecelSmoothTime;
 
     const velRate = 2.0 / smoothTime;
     this.velocity.x = expDamp(this.velocity.x, this.desiredVel.x, velRate, dt);
@@ -402,7 +642,6 @@ export class LocomotionState {
       this.velocity.z = 0;
     }
 
-    // Track acceleration for inertial pitch/roll
     const rawAx = (this.velocity.x - this._prevVelX) / dt;
     const rawAz = (this.velocity.z - this._prevVelZ) / dt;
     this._prevVelX = this.velocity.x;
@@ -410,7 +649,7 @@ export class LocomotionState {
     this.acceleration.x = expDamp(this.acceleration.x, rawAx, 12, dt);
     this.acceleration.z = expDamp(this.acceleration.z, rawAz, 12, dt);
 
-    // Zero-delay Jump trigger
+    // Zero-delay Jump
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
       this.velocity.y = c.jumpVelocity;
       this.isGrounded = false;
@@ -422,31 +661,22 @@ export class LocomotionState {
       this.justJumped = true;
     }
 
-    // Vertical gravity
     if (!this.isGrounded) {
       this.airTime += dt;
       let grav = c.gravity;
-      if (this.velocity.y < 0) {
-        grav *= c.fallGravityMultiplier;
-      } else if (!isJumpHeld && this.velocity.y > 1.2) {
-        grav *= c.lowJumpGravityMultiplier;
-      }
+      if (this.velocity.y < 0) grav *= c.fallGravityMultiplier;
+      else if (!isJumpHeld && this.velocity.y > 1.2) grav *= c.lowJumpGravityMultiplier;
       this.velocity.y = Math.max(-c.maxFallSpeed, this.velocity.y - grav * dt);
     }
 
-    // Integrate 3D position
     this.position.x += this.velocity.x * dt;
     this.position.z += this.velocity.z * dt;
     this.position.y += this.velocity.y * dt;
 
-    // Horizontal wall collision + systemic physics bump impact detection
+    // Wall collision + systemic bump + wall proximity tracking
     const activeStepTol = this.isGrounded ? c.stepUpTolerance : c.airLedgeForgiveness;
     if (level) {
-      const col = level.resolveHorizontalCollisions(
-        this.position,
-        c.collisionRadius,
-        activeStepTol
-      );
+      const col = level.resolveHorizontalCollisions(this.position, c.collisionRadius, activeStepTol);
       if (col.hit) {
         const intoWallSpeed = -(this.velocity.x * col.nx + this.velocity.z * col.nz);
         if (!this._inWallContact && intoWallSpeed > 2.3 && this._bumpCooldown <= 0) {
@@ -474,17 +704,20 @@ export class LocomotionState {
       } else {
         this._inWallContact = false;
       }
+
+      const prox = level.getWallProximity(this.position, 0.72);
+      if (prox) {
+        const w = clamp(1 - (prox.dist - c.collisionRadius) / 0.32, 0, 1);
+        this.wallProx.weight = expDamp(this.wallProx.weight, w, 14, dt);
+        this.wallProx.nx = prox.nx;
+        this.wallProx.nz = prox.nz;
+      } else {
+        this.wallProx.weight = expDamp(this.wallProx.weight, 0, 12, dt);
+      }
     }
 
-    // Query surface height + exact normal underneath character
     const info = level
-      ? level.getGroundInfoAt(
-          this.position.x,
-          this.position.z,
-          this.position.y,
-          activeStepTol,
-          0.18
-        )
+      ? level.getGroundInfoAt(this.position.x, this.position.z, this.position.y, activeStepTol, 0.18)
       : { height: 0, nx: 0, ny: 1, nz: 0 };
     this.groundHeight = info.height;
     this.groundNormal.x = info.nx;
@@ -498,10 +731,10 @@ export class LocomotionState {
         this.modeTimer = 0;
         this.airTime = 0;
       } else {
-        this.position.y = expDamp(this.position.y, info.height, 28, dt);
-        if (Math.abs(this.position.y - info.height) < 0.004) {
-          this.position.y = info.height;
-        }
+        // Tighter glue on sloped ramps so sprinting downhill never floats!
+        const deltaH = Math.abs(this.position.y - info.height);
+        this.position.y = deltaH < 0.14 ? expDamp(this.position.y, info.height, 48, dt) : expDamp(this.position.y, info.height, 26, dt);
+        if (Math.abs(this.position.y - info.height) < 0.003) this.position.y = info.height;
         this.velocity.y = 0;
       }
     } else {
@@ -523,7 +756,6 @@ export class LocomotionState {
     this.distanceToGround = Math.max(0, this.position.y - info.height);
     this.speed = Math.hypot(this.velocity.x, this.velocity.z);
 
-    // Agile facing rotation with ~0.11–0.19s smoothing (never snaps!)
     if (this.locoMode === 'pivot') {
       this.yawSpring.step(this.pivotTargetYaw, c.turnSmoothTimePivot, dt);
     } else if (sMag > 0.06 || this.speed > 0.25) {
@@ -532,7 +764,7 @@ export class LocomotionState {
       const targetYaw = Math.atan2(steerX, steerZ);
 
       const turnSmooth = !this.isGrounded
-        ? 0.24
+        ? 0.30
         : this.speed < 0.5
           ? c.turnSmoothTimeIdle
           : this.speed < 2.9
@@ -549,7 +781,6 @@ export class LocomotionState {
     this._prevYaw = yaw;
     this.yawRate = expDamp(this.yawRate, rawYawRate, 14, dt);
 
-    // Compute anticipatory head & chest look-at lead BEFORE the hips catch up!
     if (mag > 0.1) {
       const leadAngle = deltaAngle(yaw, desiredYaw);
       this.headLeadYaw = clamp(leadAngle, -c.maxHeadLeadYaw, c.maxHeadLeadYaw);
@@ -569,7 +800,6 @@ export class LocomotionState {
     this.forwardAccel = this.acceleration.x * nfX + this.acceleration.z * nfZ;
     this.lateralAccel = this.acceleration.x * nlX + this.acceleration.z * nlZ;
 
-    // Momentum-driven posture lean (lunge forward on start, lean back on hard stop!)
     this._updateWeights();
     const baseLean =
       this.walkWeight * c.forwardLeanWalk +
@@ -592,11 +822,7 @@ export class LocomotionState {
       const dipBack = p < 0.5 ? -0.14 * this.modeIntensity : 0.18 * this.modeIntensity;
       targetLeanPitch = clamp(dipBack, c.maxBackLean, c.maxForwardLean);
     } else {
-      targetLeanPitch = clamp(
-        baseLean + this.forwardAccel * c.forwardLeanPerAccel,
-        c.maxBackLean,
-        c.maxForwardLean
-      );
+      targetLeanPitch = clamp(baseLean + this.forwardAccel * c.forwardLeanPerAccel, c.maxBackLean, c.maxForwardLean);
     }
 
     const pivotExtraRoll =
@@ -617,23 +843,17 @@ export class LocomotionState {
     const c = LOCOMOTION_CONFIG;
     const s = this.speed;
 
-    if (!this.isGrounded) {
-      this.activeLabel = this.velocity.y > 0.6 ? 'Jump' : 'Fall';
-    } else if (this.locoMode === 'pivot') {
-      this.activeLabel = 'Pivot';
-    } else if (this.locoMode === 'stop') {
-      this.activeLabel = 'Stop';
-    } else if (this.locoMode === 'start') {
-      this.activeLabel = 'Start';
-    } else if (s < 0.18) {
-      this.activeLabel = 'Idle';
-    } else if (s < 2.8) {
-      this.activeLabel = 'Walk';
-    } else if (s < 6.4) {
-      this.activeLabel = 'Run';
-    } else {
-      this.activeLabel = 'Sprint';
-    }
+    if (this.locoMode === 'vault') this.activeLabel = 'Vault';
+    else if (this.locoMode === 'mantle') this.activeLabel = 'Mantle';
+    else if (this.locoMode === 'climb') this.activeLabel = 'Climb';
+    else if (!this.isGrounded) this.activeLabel = this.velocity.y > 0.6 ? 'Jump' : 'Fall';
+    else if (this.locoMode === 'pivot') this.activeLabel = 'Pivot';
+    else if (this.locoMode === 'stop') this.activeLabel = 'Stop';
+    else if (this.locoMode === 'start') this.activeLabel = 'Start';
+    else if (s < 0.18) this.activeLabel = 'Idle';
+    else if (s < 2.8) this.activeLabel = 'Walk';
+    else if (s < 6.4) this.activeLabel = 'Run';
+    else this.activeLabel = 'Sprint';
 
     const moving = smoothstep(0.06, 0.6, s);
     const sprintW = smoothstep(c.sprintBlendStart, c.sprintBlendEnd, s);
