@@ -1,16 +1,16 @@
-import { SpringAngle, SpringScalar, SpringVec3, clamp, wrapAngle } from '../core/springs.js';
+import { SpringAngle, SpringScalar, SpringVec3, clamp, lerp, smoothstep, wrapAngle } from '../core/springs.js';
 
 /**
- * Smooth critically-damped third-person orbit camera.
- * Tracks horizontal position with subtle look-ahead AND vertical elevation
- * smoothly so jumping and climbing platforms never jitter.
+ * Smooth critically-damped third-person orbit camera with:
+ * - Velocity look-ahead & smooth elevation tracking
+ * - Dynamic speed-scaled FOV (45° idle -> 49° run -> 53° sprint)
+ * - Subtle landing & bump impact dip impulse
  */
 export class FollowCamera {
   constructor(camera) {
     this.camera = camera;
     this.preset = 'follow'; // 'follow' | 'side' | 'front'
 
-    // Almost straight behind character so W runs dead-center onto the stepped course ahead
     this.targetYaw = Math.PI * 0.99;
     this.targetPitch = 0.22;
     this.targetDistance = 5.2;
@@ -20,6 +20,10 @@ export class FollowCamera {
     this.distSpring = new SpringScalar(this.targetDistance);
     this.pivotSpring = new SpringVec3(0, 1.08, 0);
 
+    // Subtle cinematic camera feel springs
+    this.fovSpring = new SpringScalar(45);
+    this.impactDipSpring = new SpringScalar(0);
+
     this.minPitch = -0.02;
     this.maxPitch = 1.32;
     this.minDistance = 1.8;
@@ -27,6 +31,10 @@ export class FollowCamera {
     this.pivotHeight = 1.08;
 
     this.applyImmediate(0, 0, 0);
+  }
+
+  addImpactImpulse(strength = 0.5) {
+    this.impactDipSpring.velocity -= clamp(strength, 0.1, 1.0) * 1.45;
   }
 
   setPreset(preset, characterYaw = 0) {
@@ -50,6 +58,8 @@ export class FollowCamera {
     this.targetYaw = wrapAngle(characterYaw + Math.PI * 0.99);
     this.targetPitch = 0.22;
     this.targetDistance = 5.2;
+    this.fovSpring.reset(45);
+    this.impactDipSpring.reset(0);
   }
 
   getForwardXZ() {
@@ -99,7 +109,8 @@ export class FollowCamera {
       this.targetYaw = wrapAngle(charYaw);
     }
 
-    const lookAheadFactor = this.preset === 'side' ? 0.12 : 0.075;
+    const speed = Math.hypot(charVel.x, charVel.z);
+    const lookAheadFactor = this.preset === 'side' ? 0.12 : 0.08;
     const targetPivotX = charPos.x + charVel.x * lookAheadFactor;
     const targetPivotZ = charPos.z + charVel.z * lookAheadFactor;
     const targetPivotY = charPos.y + this.pivotHeight;
@@ -107,19 +118,28 @@ export class FollowCamera {
     const safeDt = Math.min(0.05, Math.max(0.0001, dt));
     this.pivotSpring.x.step(targetPivotX, 0.12, safeDt);
     this.pivotSpring.z.step(targetPivotZ, 0.12, safeDt);
-    // Slightly softer vertical tracking so short hops stay calm and grounded
-    this.pivotSpring.y.step(targetPivotY, 0.18, safeDt);
+    this.pivotSpring.y.step(targetPivotY, 0.175, safeDt);
 
     this.yawSpring.step(this.targetYaw, isDragging ? 0.05 : 0.12, safeDt);
     this.pitchSpring.step(this.targetPitch, isDragging ? 0.05 : 0.12, safeDt);
     this.distSpring.step(this.targetDistance, 0.13, safeDt);
 
+    // Subtle dynamic FOV widens smoothly at run/sprint speed for genuine momentum feel
+    const targetFov = lerp(45, 53.5, smoothstep(2.0, 8.5, speed));
+    const fov = this.fovSpring.step(targetFov, 0.28, safeDt);
+    if (Math.abs(this.camera.fov - fov) > 0.02) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.impactDipSpring.step(0, 0.15, safeDt);
     this._writeCameraTransform();
   }
 
   _writeCameraTransform() {
+    const dip = this.impactDipSpring.value;
     const px = this.pivotSpring.x.value;
-    const py = this.pivotSpring.y.value;
+    const py = this.pivotSpring.y.value + dip;
     const pz = this.pivotSpring.z.value;
 
     const yaw = this.yawSpring.value;

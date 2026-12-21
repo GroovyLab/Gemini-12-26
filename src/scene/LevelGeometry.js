@@ -1,11 +1,9 @@
 import * as THREE from 'three';
 
 /**
- * Clean untextured greybox obstacle course with solid collision & surface queries:
- * - Stepped plinth staircase directly ahead of spawn (instant jump playground)
- * - Side jump-gap decks & low vaulting boxes
- * - Smooth sloped ramp rising to a raised deck
- * - Per-foot ground height sampling so feet plant flush on blocks and ramps
+ * Clean untextured greybox obstacle course with solid collision,
+ * per-point surface normal queries (for slope-conforming Foot IK),
+ * and impact normal reporting (for systemic physics bump reactions).
  */
 export class LevelGeometry {
   constructor() {
@@ -15,7 +13,6 @@ export class LevelGeometry {
     this.boxes = []; // { minX, maxX, minZ, maxZ, height }
     this.ramps = []; // { minX, maxX, minZ, maxZ, startH, endH, axis: '+z'|'-z'|'+x'|'-x' }
 
-    // Matte greybox materials matching studio aesthetic (zero textures)
     this.matSide = new THREE.MeshStandardMaterial({
       color: 0x828891,
       roughness: 0.84,
@@ -49,7 +46,6 @@ export class LevelGeometry {
     mesh.receiveShadow = true;
     this.group.add(mesh);
 
-    // Subtle greybox edge wireframe so ledges & depth read crisply in motion
     const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), this.matEdge);
     edges.position.copy(mesh.position);
     this.group.add(edges);
@@ -63,14 +59,10 @@ export class LevelGeometry {
     });
   }
 
-  /**
-   * Builds a sloped wedge ramp rising from startH to endH along `axis` ('+z', '-z', '+x', '-x').
-   */
   _addRamp(cx, cz, width, depth, startH, endH, axis = '+z') {
     const hw = width * 0.5;
     const hd = depth * 0.5;
 
-    // Height at each corner (x, z)
     const getH = (x, z) => {
       if (axis === '+z') return startH + (endH - startH) * ((z + hd) / depth);
       if (axis === '-z') return startH + (endH - startH) * ((hd - z) / depth);
@@ -83,21 +75,15 @@ export class LevelGeometry {
     const h11 = getH(hw, hd);
     const h01 = getH(-hw, hd);
 
-    // Construct prism vertices manually with exact outward normals
     const verts = new Float32Array([
-      // Top slope face (CCW viewed from above)
       -hw, h00, -hd,  -hw, h01, hd,   hw, h11, hd,
       -hw, h00, -hd,   hw, h11, hd,   hw, h10, -hd,
-      // Front (+Z)
       -hw, 0, hd,      hw, 0, hd,     hw, h11, hd,
       -hw, 0, hd,      hw, h11, hd,   -hw, h01, hd,
-      // Back (-Z)
       hw, 0, -hd,     -hw, 0, -hd,   -hw, h00, -hd,
       hw, 0, -hd,     -hw, h00, -hd,  hw, h10, -hd,
-      // Left (-X)
       -hw, 0, -hd,    -hw, 0, hd,    -hw, h01, hd,
       -hw, 0, -hd,    -hw, h01, hd,  -hw, h00, -hd,
-      // Right (+X)
       hw, 0, hd,       hw, 0, -hd,    hw, h10, -hd,
       hw, 0, hd,       hw, h10, -hd,  hw, h11, hd,
     ]);
@@ -116,6 +102,22 @@ export class LevelGeometry {
     edges.position.set(cx, 0, cz);
     this.group.add(edges);
 
+    // Precompute exact outward unit normal of ramp slope
+    const slope = endH - startH;
+    let nx = 0;
+    let ny = 1;
+    let nz = 0;
+    if (axis === '+z') {
+      nz = -slope / depth;
+    } else if (axis === '-z') {
+      nz = slope / depth;
+    } else if (axis === '+x') {
+      nx = -slope / width;
+    } else {
+      nx = slope / width;
+    }
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+
     this.ramps.push({
       minX: cx - hw,
       maxX: cx + hw,
@@ -124,32 +126,34 @@ export class LevelGeometry {
       startH,
       endH,
       axis,
+      nx: nx / nLen,
+      ny: ny / nLen,
+      nz: nz / nLen,
     });
   }
 
   _buildCourse() {
-    // 1. Welcoming stepped jump pyramid directly ahead of spawn (+Z)
+    // 1. Stepped jump pyramid directly ahead of spawn (+Z)
     this._addBox(0, 5.4, 3.6, 2.2, 0.50);
     this._addBox(0, 8.0, 3.6, 2.4, 1.00, this.matAccent);
     this._addBox(0, 10.9, 3.8, 2.8, 1.55);
     this._addBox(0, 14.3, 3.8, 3.2, 1.00, this.matAccent);
 
-    // 2. Left-side quick low blocks & gap jump challenge (+X in character frame is left)
+    // 2. Left-side quick low blocks & gap jump challenge
     this._addBox(4.8, 5.2, 2.2, 2.2, 0.65);
     this._addBox(5.2, 9.2, 2.8, 2.8, 1.15, this.matAccent);
-    // 2.6m sprint jump gap between Z=10.6 and Z=13.2
     this._addBox(5.2, 14.6, 2.8, 2.8, 1.15);
     this._addBox(5.2, 18.2, 2.6, 2.6, 1.95, this.matAccent);
 
-    // 3. Right-side ramp leading up to a high overlook deck (-X is right)
+    // 3. Right-side ramp leading up to a raised overlook deck
     this._addRamp(-5.2, 6.8, 2.8, 5.4, 0.0, 1.45, '+z');
     this._addBox(-5.2, 11.2, 3.0, 3.4, 1.45, this.matAccent);
-    // Stepping stone off the side of the overlook
     this._addBox(-8.6, 11.2, 2.2, 2.2, 0.78);
 
-    // 4. Low quick-hop hurdles close to origin for testing rapid run+jump flow
+    // 4. Low quick-hop hurdles & a tall sprint-bump wall to test systemic bump reactions!
     this._addBox(3.4, 2.2, 1.6, 0.9, 0.42, this.matAccent);
     this._addBox(-3.2, 2.2, 1.6, 1.0, 0.55);
+    this._addBox(-8.8, 3.5, 1.4, 3.8, 2.2, this.matSide);
   }
 
   _rampHeightAt(ramp, x, z) {
@@ -165,18 +169,24 @@ export class LevelGeometry {
   }
 
   /**
-   * Returns highest walkable surface beneath (x, z) that is at or below `refY + stepTolerance`.
-   * Used both for character grounding and per-foot IK height alignment.
+   * Returns highest walkable surface height and unit normal under (x, z).
+   * Enables slope-conforming Foot IK on ramps, curbs, and platforms.
    */
-  getGroundHeightAt(x, z, refY = 0, stepTolerance = 0.34, pad = 0.0) {
-    let best = 0;
+  getGroundInfoAt(x, z, refY = 0, stepTolerance = 0.34, pad = 0.0) {
+    let bestH = 0;
+    let nx = 0;
+    let ny = 1;
+    let nz = 0;
     const maxY = refY + stepTolerance;
 
     for (let i = 0; i < this.boxes.length; i++) {
       const b = this.boxes[i];
       if (x >= b.minX - pad && x <= b.maxX + pad && z >= b.minZ - pad && z <= b.maxZ + pad) {
-        if (b.height <= maxY && b.height > best) {
-          best = b.height;
+        if (b.height <= maxY && b.height > bestH) {
+          bestH = b.height;
+          nx = 0;
+          ny = 1;
+          nz = 0;
         }
       }
     }
@@ -185,21 +195,32 @@ export class LevelGeometry {
       const r = this.ramps[i];
       if (x >= r.minX - pad && x <= r.maxX + pad && z >= r.minZ - pad && z <= r.maxZ + pad) {
         const h = this._rampHeightAt(r, x, z);
-        if (h <= maxY && h > best) {
-          best = h;
+        if (h <= maxY && h > bestH) {
+          bestH = h;
+          nx = r.nx;
+          ny = r.ny;
+          nz = r.nz;
         }
       }
     }
 
-    return best;
+    return { height: bestH, nx, ny, nz };
+  }
+
+  getGroundHeightAt(x, z, refY = 0, stepTolerance = 0.34, pad = 0.0) {
+    return this.getGroundInfoAt(x, z, refY, stepTolerance, pad).height;
   }
 
   /**
-   * Smoothly pushes the character cylinder horizontally out of any box/ramp sides
-   * that are taller than `posY + stepTolerance`. Allows effortless sliding along walls!
+   * Resolves horizontal wall collisions and returns aggregate collision impact
+   * normal & penetration depth so the physics impulse reaction layer can brace/stumble.
    */
-  resolveHorizontalCollisions(pos, radius = 0.28, stepTolerance = 0.32) {
+  resolveHorizontalCollisions(pos, radius = 0.34, stepTolerance = 0.30) {
     const maxStepY = pos.y + stepTolerance;
+    let hit = false;
+    let hitNx = 0;
+    let hitNz = 0;
+    let maxPen = 0;
 
     for (let i = 0; i < this.boxes.length; i++) {
       const b = this.boxes[i];
@@ -212,27 +233,38 @@ export class LevelGeometry {
       const distSq = dx * dx + dz * dz;
 
       if (distSq < radius * radius) {
+        let nx = 0;
+        let nz = 0;
+        let push = 0;
         if (distSq > 1e-8) {
           const dist = Math.sqrt(distSq);
-          const push = radius - dist;
-          pos.x += (dx / dist) * push;
-          pos.z += (dz / dist) * push;
+          nx = dx / dist;
+          nz = dz / dist;
+          push = radius - dist;
         } else {
-          // Center inside box: eject out nearest edge
           const penLeft = Math.abs(pos.x - b.minX);
           const penRight = Math.abs(b.maxX - pos.x);
           const penBack = Math.abs(pos.z - b.minZ);
           const penFront = Math.abs(b.maxZ - pos.z);
           const m = Math.min(penLeft, penRight, penBack, penFront);
-          if (m === penLeft) pos.x = b.minX - radius;
-          else if (m === penRight) pos.x = b.maxX + radius;
-          else if (m === penBack) pos.z = b.minZ - radius;
-          else pos.z = b.maxZ + radius;
+          if (m === penLeft) { nx = -1; push = penLeft + radius; pos.x = b.minX - radius; }
+          else if (m === penRight) { nx = 1; push = penRight + radius; pos.x = b.maxX + radius; }
+          else if (m === penBack) { nz = -1; push = penBack + radius; pos.z = b.minZ - radius; }
+          else { nz = 1; push = penFront + radius; pos.z = b.maxZ + radius; }
+        }
+        if (distSq > 1e-8) {
+          pos.x += nx * push;
+          pos.z += nz * push;
+        }
+        hit = true;
+        if (push > maxPen) {
+          maxPen = push;
+          hitNx = nx;
+          hitNz = nz;
         }
       }
     }
 
-    // Solid side walls of ramps (never block the walkable low entry edge!)
     for (let i = 0; i < this.ramps.length; i++) {
       const r = this.ramps[i];
       const clampedX = Math.max(r.minX, Math.min(pos.x, r.maxX));
@@ -245,10 +277,20 @@ export class LevelGeometry {
       const distSq = dx * dx + dz * dz;
       if (distSq < radius * radius && distSq > 1e-8) {
         const dist = Math.sqrt(distSq);
+        const nx = dx / dist;
+        const nz = dz / dist;
         const push = radius - dist;
-        pos.x += (dx / dist) * push;
-        pos.z += (dz / dist) * push;
+        pos.x += nx * push;
+        pos.z += nz * push;
+        hit = true;
+        if (push > maxPen) {
+          maxPen = push;
+          hitNx = nx;
+          hitNz = nz;
+        }
       }
     }
+
+    return { hit, nx: hitNx, nz: hitNz, depth: maxPen };
   }
 }

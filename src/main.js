@@ -31,7 +31,6 @@ function bootstrap() {
     220
   );
 
-  // Build world with jumpable obstacles, character, camera, input, and minimal HUD
   const gymScene = new TestGymScene(renderer);
   const character = new CharacterSystem(gymScene.scene, gymScene.level);
   const followCam = new FollowCamera(camera);
@@ -39,11 +38,17 @@ function bootstrap() {
   const debugVisuals = new DebugVisuals(gymScene.scene, character.rig);
   const overlay = new DevOverlay(hudRoot);
 
+  // Connect procedural ground-contact puffs to the pooled FootDust VFX
+  character.animator.onDustEvent = (x, y, z, count, intensity, dirX, dirZ) => {
+    gymScene.dust.emit(x, y, z, count, intensity, dirX, dirZ);
+  };
+
   followCam.applyImmediate(0, 0, 0);
   gymScene.followTarget(character.getWorldPosition());
 
   const resetAll = () => {
     character.reset();
+    gymScene.dust.clear();
     debugVisuals.clearTrail();
     followCam.reset(0);
     gymScene.followTarget(character.getWorldPosition());
@@ -67,6 +72,16 @@ function bootstrap() {
         input.consumeJumpPressed(),
         input.isJumpHeld()
       );
+
+      // Subtle camera impact feedback on heavy landings and wall bumps
+      if (character.locomotion.justLanded && character.locomotion.landImpactSpeed > 5.0) {
+        followCam.addImpactImpulse(Math.min(1.0, (character.locomotion.landImpactSpeed - 4.5) / 10.0));
+      }
+      if (character.locomotion.bumpEvent) {
+        followCam.addImpactImpulse(character.locomotion.bumpEvent.strength * 0.65);
+      }
+
+      gymScene.dust.update(dt);
     },
     onRender: (rawDt) => {
       const deltas = input.consumeCameraDeltas();
@@ -86,7 +101,6 @@ function bootstrap() {
     },
   });
 
-  // Internal tuning/QA handle (no visible developer UI)
   window.__lab = {
     gymScene,
     character,

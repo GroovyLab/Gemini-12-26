@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createGroundGrid } from './GroundGrid.js';
 import { LevelGeometry } from './LevelGeometry.js';
+import { FootDust } from './FootDust.js';
 
 /**
  * Classic neutral greybox studio environment:
@@ -26,6 +27,9 @@ export class TestGymScene {
     // Jumpable parkour obstacle course (always active)
     this.level = new LevelGeometry();
     this.scene.add(this.level.group);
+
+    // Subtle pooled dust puffs for high-energy ground contact feedback
+    this.dust = new FootDust(this.scene);
 
     this._shadowSnapTarget = new THREE.Vector3();
     this._sunOffset = new THREE.Vector3(10, 18, 12);
