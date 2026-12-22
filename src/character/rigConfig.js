@@ -14,7 +14,7 @@ export const RIG_CONFIG = {
   shinLength: 0.425,
   thighLength: 0.440,
   hipHalfWidth: 0.104,
-  neutralHipHeight: 0.928,
+  neutralHipHeight: 0.944,
 
   spineHeight: 0.138,
   chestHeight: 0.195,
@@ -30,8 +30,8 @@ export const RIG_CONFIG = {
 };
 
 export const LOCOMOTION_CONFIG = {
-  // Grounded athletic human speeds (m/s) — Section 6 target tuning
-  walkSpeed: 1.85,
+  // Grounded athletic human speeds (m/s) matched 1:1 with LocomotionGait profiles
+  walkSpeed: 1.65,
   runSpeed: 4.85,
   sprintSpeed: 6.80,
 
@@ -65,10 +65,10 @@ export const LOCOMOTION_CONFIG = {
   pivotCooldown: 0.36,
 
   // Continuous smoothstep speed blend bands
-  walkBlendEnd: 2.55,
+  walkBlendEnd: 2.75,
   runBlendStart: 1.85,
-  runBlendEnd: 5.20,
-  sprintBlendStart: 4.85,
+  runBlendEnd: 5.45,
+  sprintBlendStart: 4.95,
   sprintBlendEnd: 6.80,
 
   // Jump physics with Asymmetric Gravity (P2-3) & standing gather anticipation
@@ -94,15 +94,15 @@ export const LOCOMOTION_CONFIG = {
   wallJumpBackSpeed: 4.5,
   wallJumpUpSpeed: 6.2,
 
-  // Momentum lean & strictly clamped banking (P2-1)
-  forwardLeanPerAccel: 0.022,
-  forwardLeanWalk: 0.045,
-  forwardLeanRun: 0.20,
-  forwardLeanSprint: 0.314, // 18 deg
-  bankPerYawVelSpeed: 0.0155,
-  maxBankAngle: 0.279,      // +/-16 deg hard clamp
-  maxForwardLean: 0.42,
-  maxBackLean: -0.24,
+  // Momentum lean & strictly clamped banking (clean athletic posture!)
+  forwardLeanPerAccel: 0.018,
+  forwardLeanWalk: 0.044,   // ~2.5 deg
+  forwardLeanRun: 0.192,    // ~11.0 deg
+  forwardLeanSprint: 0.280, // ~16.0 deg
+  bankPerYawVelSpeed: 0.0125,
+  maxBankAngle: 0.244,      // +/-14 deg hard clamp
+  maxForwardLean: 0.36,
+  maxBackLean: -0.22,
 
   // Anatomical neck/head clamps (P0-2)
   neckPitchDownMax: 0.611, // +35 deg rotation.x (looking down)
@@ -111,12 +111,12 @@ export const LOCOMOTION_CONFIG = {
 
   // Sprint stride joint clamps (P2-1)
   hipFlexionMax: 1.134,    // +65 deg
-  hipExtensionMax: -0.436, // -25 deg
-  rearKneeHeelKick: 2.007, // 115 deg
+  hipExtensionMax: -0.489, // -28 deg
+  rearKneeHeelKick: 2.094, // 120 deg
 
   // Upper-body look-at anticipation
-  maxHeadLeadYaw: 0.56,
-  maxChestLeadYaw: 0.32,
+  maxHeadLeadYaw: 0.52,
+  maxChestLeadYaw: 0.28,
 };
 
 export const TRAVERSAL_CONFIG = {

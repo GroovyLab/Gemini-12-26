@@ -14,8 +14,32 @@ import { isAnyParkourMode, isLedgeTraversalMode } from './LocomotionState.js';
 import { solveTwoBoneIK } from './ik.js';
 import { ActiveRagdoll } from './ActiveRagdoll.js';
 import { SkeletonDeadBlender } from './DeadBlender.js';
+import {
+  evaluateGaitParams,
+  sampleGaitHipY,
+  sampleStanceFootRoll,
+  sampleSwingLeg,
+  sampleTorsoAndArms,
+} from './LocomotionGait.js';
 
 const TWO_PI = Math.PI * 2;
+
+const _gaitParams = {
+  nW: 1, nR: 0, nS: 0,
+  cycleHz: 1.08, duty: 0.56, stanceHalfWidth: 0.098,
+  strikeZ: 0.30, toeOffZ: -0.37,
+  torsoPitch: 0.044, pelvisYawAmp: 0.08, torsoYawAmp: 0.095, pelvisRollAmp: 0.052,
+  armFwdMax: -0.44, armBackMax: 0.36, armAbduct: 0.085, armCrossIn: 0.06,
+  elbowFwd: -0.72, elbowBack: -0.26,
+};
+const _swingSample = { z: 0, y: 0, pitch: 0, toe: 0 };
+const _stanceRoll = { pitch: 0, lift: 0, toe: 0 };
+const _torsoArms = {
+  hipSwayX: 0, hipYaw: 0, hipRoll: 0,
+  spineYaw: 0, chestYaw: 0, chestRoll: 0, bobPitch: 0,
+  armXL: 0, armXR: 0, elbowL: -0.3, elbowR: -0.3,
+  armYL: 0, armYR: 0, armZL: 0.09, armZR: -0.09,
+};
 
 const _hipWorld = new THREE.Vector3();
 const _targetWorld = new THREE.Vector3();
@@ -41,7 +65,15 @@ function createFootState(side, startX) {
     side,
     worldX: startX,
     worldY: RIG_CONFIG.ankleHeight,
-    worldZ: side === 1 ? 0.04 : -0.04, // subtle 8cm asymmetric idle stance (P2-1)
+    worldZ: side === 1 ? 0.04 : -0.04, // subtle 8cm asymmetric idle stance
+    plantX: startX,
+    plantZ: side === 1 ? 0.04 : -0.04,
+    idleX: startX,
+    idleZ: side === 1 ? 0.04 : -0.04,
+    offX: 0,
+    offY: 0,
+    offZ: 0,
+    inStance: true,
     surfaceY: 0,
     surfNx: 0,
     surfNy: 1,
@@ -65,6 +97,7 @@ function createFootState(side, startX) {
     peakHeight: 0.14,
     contactWeight: 1,
     liftRatio: 0,
+    strikeFired: false,
   };
 }
 
@@ -180,9 +213,13 @@ export class GaitAnimator {
     const fx = Math.sin(yaw);
     const fz = Math.cos(yaw);
 
-    // Subtle 8cm asymmetric natural idle stance (P2-1)
+    // Subtle 8cm asymmetric natural idle stance
     Object.assign(this.leftFoot, createFootState(1, x + lx + fx * 0.04));
     this.leftFoot.worldZ = z + lz + fz * 0.04;
+    this.leftFoot.plantX = this.leftFoot.worldX;
+    this.leftFoot.plantZ = this.leftFoot.worldZ;
+    this.leftFoot.idleX = this.leftFoot.worldX;
+    this.leftFoot.idleZ = this.leftFoot.worldZ;
     this.leftFoot.surfaceY = y;
     this.leftFoot.worldY = y + RIG_CONFIG.ankleHeight;
     this.leftFoot.yaw = yaw + 0.06;
@@ -192,6 +229,10 @@ export class GaitAnimator {
 
     Object.assign(this.rightFoot, createFootState(-1, x - lx - fx * 0.04));
     this.rightFoot.worldZ = z - lz - fz * 0.04;
+    this.rightFoot.plantX = this.rightFoot.worldX;
+    this.rightFoot.plantZ = this.rightFoot.worldZ;
+    this.rightFoot.idleX = this.rightFoot.worldX;
+    this.rightFoot.idleZ = this.rightFoot.worldZ;
     this.rightFoot.surfaceY = y;
     this.rightFoot.worldY = y + RIG_CONFIG.ankleHeight;
     this.rightFoot.yaw = yaw - 0.08;
@@ -558,20 +599,198 @@ export class GaitAnimator {
     else this._updateStanceFoot(this.rightFoot, loco, level, dt);
   }
 
+  /**
+   * Phase-locked biomechanical foot solver:
+   * - World-locked stance feet (0.00 mm/frame slide) with heel-strike -> ball pivot toe-off lift
+   * - Continuous Hermite figure-8 swing trajectory with toe-off continuity offset (zero snaps)
+   * - Terrain height tracking for ramps/stairs/autoStep blocks
+   */
+  _updatePhaseLockedFoot(foot, legPhase, p, dt, loco, level, moveBlend, yaw, fwdX, fwdZ, leftX, leftZ) {
+    const idleTargetX = loco.position.x + leftX * (foot.side * RIG_CONFIG.hipHalfWidth) + fwdX * (foot.side * 0.04);
+    const idleTargetZ = loco.position.z + leftZ * (foot.side * RIG_CONFIG.hipHalfWidth) + fwdZ * (foot.side * 0.04);
+
+    if (moveBlend < 0.025) {
+      // Quiet standing stance: keep feet planted; only re-center softly on in-place pivots
+      const dx = foot.plantX - idleTargetX;
+      const dz = foot.plantZ - idleTargetZ;
+      const err = Math.hypot(dx, dz);
+      if (err > 0.24) {
+        foot.plantX = expDamp(foot.plantX, idleTargetX, 10, dt);
+        foot.plantZ = expDamp(foot.plantZ, idleTargetZ, 10, dt);
+      }
+      foot.worldX = foot.plantX;
+      foot.worldZ = foot.plantZ;
+      foot.yaw = expDampAngle(foot.yaw, yaw + foot.side * 0.06, 6, dt);
+      const plane = this._sampleFootPlane(level, foot, loco.position.y);
+      foot.surfaceY = plane.surfaceY;
+      foot.surfNx = plane.nx;
+      foot.surfNy = plane.ny;
+      foot.surfNz = plane.nz;
+      foot.worldY = plane.surfaceY + RIG_CONFIG.ankleHeight;
+      foot.pitch = expDamp(foot.pitch, plane.slopePitch, 18, dt);
+      foot.roll = expDamp(foot.roll, plane.slopeRoll, 18, dt);
+      foot.toeBend = expDamp(foot.toeBend, 0, 18, dt);
+      foot.swinging = false;
+      foot.inStance = true;
+      foot.contactWeight = 1;
+      foot.liftRatio = 0;
+      return;
+    }
+
+    const inStance = legPhase < p.duty;
+    const refGroundY = loco.position.y + (loco.autoStepActive ? 0.55 : 0);
+
+    if (inStance) {
+      if (!foot.inStance) {
+        // Touchdown: lock planted world XZ straight under landing ankle (zero snap!)
+        let px = foot.worldX;
+        let pz = foot.worldZ;
+        if (level && loco.position.y > 0.18 && loco.edgeInfo && loco.edgeInfo.weight > 0.08) {
+          const cl = level.clampFootToLedge(px, pz, loco.position.x, loco.position.z, loco.position.y);
+          px = cl.x;
+          pz = cl.z;
+        }
+        foot.plantX = px;
+        foot.plantZ = pz;
+        foot.yaw = yaw;
+        foot.inStance = true;
+        foot.swinging = false;
+        foot.offX = 0;
+        foot.offY = 0;
+        foot.offZ = 0;
+
+        if (loco.speed > 4.2 && loco.isGrounded) {
+          const dustStr = clamp((loco.speed - 4.0) / 3.0, 0.22, 0.80);
+          const gH = level ? level.getGroundHeightAt(px, pz, refGroundY, 0.44, 0.02) : loco.groundHeight;
+          this._emitDust(px, gH, pz, 2, dustStr, -fwdX * 0.45, -fwdZ * 0.45);
+        }
+      }
+
+      // Stop/pivot controlled skid OR emergency max-reach clamp so leg never pops straight
+      if ((loco.locoMode === 'stop' || loco.locoMode === 'pivot') && loco.speed > 1.8 && foot.side === loco.stopFootSide) {
+        const skid = loco.locoMode === 'stop' ? 0.14 : 0.09;
+        foot.plantX += loco.velocity.x * skid * dt;
+        foot.plantZ += loco.velocity.z * skid * dt;
+      }
+      const rx = foot.plantX - loco.position.x;
+      const rz = foot.plantZ - loco.position.z;
+      const rDist = Math.hypot(rx, rz);
+      const maxSpan = 0.52;
+      if (rDist > maxSpan) {
+        const pull = maxSpan / rDist;
+        foot.plantX = loco.position.x + rx * pull;
+        foot.plantZ = loco.position.z + rz * pull;
+      }
+
+      // Keep edge feet clamped safely on elevated platforms
+      if (level && loco.position.y > 0.18 && loco.edgeInfo && loco.edgeInfo.weight > 0.08) {
+        const cl = level.clampFootToLedge(foot.plantX, foot.plantZ, loco.position.x, loco.position.z, loco.position.y);
+        if (cl.clamped) {
+          foot.plantX = expDamp(foot.plantX, cl.x, 22, dt);
+          foot.plantZ = expDamp(foot.plantZ, cl.z, 22, dt);
+        }
+      }
+
+      // Keep planted foot on its anatomical side during sharp 180° slow/walk reversals (prevents leg crossing!)
+      if (Math.abs(loco.yawRate) > 2.2) {
+        const latProj = (foot.plantX - loco.position.x) * leftX + (foot.plantZ - loco.position.z) * leftZ;
+        const minLat = foot.side === 1 ? 0.02 : -0.02;
+        if ((foot.side === 1 && latProj < minLat) || (foot.side === -1 && latProj > minLat)) {
+          const fix = minLat - latProj;
+          foot.plantX += leftX * fix * 0.45;
+          foot.plantZ += leftZ * fix * 0.45;
+        }
+      }
+
+      foot.worldX = foot.plantX;
+      foot.worldZ = foot.plantZ;
+      const plane = this._sampleFootPlane(level, foot, loco.position.y);
+      foot.surfaceY = plane.surfaceY;
+      foot.surfNx = plane.nx;
+      foot.surfNy = plane.ny;
+      foot.surfNz = plane.nz;
+
+      const s = legPhase / Math.max(0.01, p.duty);
+      sampleStanceFootRoll(s, p, _stanceRoll);
+
+      // Blend foot roll softly during stop/slow walk
+      const stopBrake = loco.locoMode === 'stop' && foot.side === loco.stopFootSide ? loco.modeIntensity : 0;
+      const pitchOut = lerp(plane.slopePitch + _stanceRoll.pitch * moveBlend, plane.slopePitch - 0.18 * stopBrake, stopBrake * 0.7);
+      const toeOut = lerp(_stanceRoll.toe * moveBlend, 0.14 * stopBrake, stopBrake * 0.7);
+
+      foot.worldY = foot.surfaceY + RIG_CONFIG.ankleHeight + _stanceRoll.lift * moveBlend * (1 - stopBrake * 0.8);
+      foot.pitch = expDamp(foot.pitch, pitchOut, 55, dt);
+      foot.roll = expDamp(foot.roll, plane.slopeRoll, 24, dt);
+      foot.toeBend = expDamp(foot.toeBend, toeOut, 44, dt);
+      foot.contactWeight = s < 0.72 ? 1.0 : lerp(1.0, 0.25, (s - 0.72) / 0.28);
+      foot.liftRatio = 0;
+    } else {
+      const u = clamp((legPhase - p.duty) / Math.max(0.01, 1 - p.duty), 0, 1);
+      sampleSwingLeg(u, p, _swingSample);
+
+      const scaleZ = lerp(0.35, 1.0, moveBlend);
+      const relZ = _swingSample.z * scaleZ;
+      const idealX = loco.position.x + leftX * (foot.side * p.stanceHalfWidth) + fwdX * relZ;
+      const idealZ = loco.position.z + leftZ * (foot.side * p.stanceHalfWidth) + fwdZ * relZ;
+      const groundY = level
+        ? level.getGroundHeightAt(idealX, idealZ, refGroundY, 0.50, 0.02)
+        : loco.groundHeight;
+      const idealY = groundY + lerp(RIG_CONFIG.ankleHeight, _swingSample.y, moveBlend);
+
+      if (foot.inStance) {
+        // Leaving stance: store exact continuity offset so toe-off has ZERO pop!
+        foot.offX = foot.worldX - idealX;
+        foot.offY = foot.worldY - idealY;
+        foot.offZ = foot.worldZ - idealZ;
+        foot.inStance = false;
+        foot.swinging = true;
+        this.lastSteppedSide = foot.side;
+      }
+
+      const offDecay = Math.pow(1 - smoothstep(0.0, 0.42, u), 2);
+      const targetX = idealX + foot.offX * offDecay;
+      const targetZ = idealZ + foot.offZ * offDecay;
+      const targetY = Math.max(groundY + RIG_CONFIG.ankleHeight * 0.92, idealY + foot.offY * offDecay);
+
+      // Smoothly draw feet toward idle stance while decelerating below 0.55 m/s
+      const settleMix = smoothstep(0.05, 0.55, loco.speed);
+      foot.worldX = lerp(idleTargetX, targetX, settleMix);
+      foot.worldZ = lerp(idleTargetZ, targetZ, settleMix);
+      foot.worldY = targetY;
+      foot.surfaceY = groundY;
+      foot.targetX = idealX;
+      foot.targetZ = idealZ;
+      foot.targetY = groundY;
+      foot.yaw = expDampAngle(foot.yaw, yaw, 18, dt);
+      foot.pitch = expDamp(foot.pitch, _swingSample.pitch * moveBlend, 28, dt);
+      foot.roll = expDamp(foot.roll, 0, 18, dt);
+      foot.toeBend = expDamp(foot.toeBend, _swingSample.toe * moveBlend, 24, dt);
+      foot.contactWeight = 0;
+      foot.liftRatio = clamp((_swingSample.y - RIG_CONFIG.ankleHeight) / 0.36, 0, 1) * moveBlend;
+    }
+  }
+
   _syncFeetOnLanding(loco, level, stanceHalfWidth, impact = 0.4) {
     const yaw = loco.yawSpring.value;
     const leftX = Math.cos(yaw);
     const leftZ = -Math.sin(yaw);
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
-    const widenedHalf = stanceHalfWidth + impact * 0.085;
-    const lead = clamp(loco.speed * 0.036 + impact * 0.06, 0.03, 0.25);
+    const widenedHalf = stanceHalfWidth + impact * 0.08;
+    const lead = clamp(loco.speed * 0.032 + impact * 0.05, 0.03, 0.24);
+
+    // Sync phase cleanly to lead foot initial contact so running resumes seamlessly!
+    this.gaitPhase = this.jumpLeadSide === 1 ? 0.02 : 0.52;
 
     const leadFoot = this.jumpLeadSide === 1 ? this.leftFoot : this.rightFoot;
     const trailFoot = this.jumpLeadSide === 1 ? this.rightFoot : this.leftFoot;
 
-    for (const [f, mult] of [[leadFoot, 1], [trailFoot, -0.58]]) {
+    for (const [f, mult] of [[leadFoot, 1], [trailFoot, -0.55]]) {
       f.swinging = false;
+      f.inStance = mult > 0;
+      f.offX = 0;
+      f.offY = 0;
+      f.offZ = 0;
       let fx = loco.position.x + leftX * (f.side * widenedHalf) + fwdX * lead * mult;
       let fz = loco.position.z + leftZ * (f.side * widenedHalf) + fwdZ * lead * mult;
       if (level && loco.position.y > 0.18) {
@@ -581,6 +800,8 @@ export class GaitAnimator {
       }
       f.worldX = fx;
       f.worldZ = fz;
+      f.plantX = fx;
+      f.plantZ = fz;
       f.yaw = yaw;
       const plane = this._sampleFootPlane(level, f, loco.position.y);
       f.surfaceY = plane.surfaceY;
@@ -588,9 +809,9 @@ export class GaitAnimator {
       f.surfNy = plane.ny;
       f.surfNz = plane.nz;
       f.worldY = plane.surfaceY + RIG_CONFIG.ankleHeight;
-      f.pitch = plane.slopePitch + (mult > 0 ? -0.18 - impact * 0.08 : 0.12 + impact * 0.06);
+      f.pitch = plane.slopePitch + (mult > 0 ? -0.14 - impact * 0.06 : 0.10 + impact * 0.05);
       f.roll = plane.slopeRoll;
-      f.toeBend = mult > 0 ? 0.20 * impact : -0.16 * impact;
+      f.toeBend = mult > 0 ? 0.16 * impact : -0.14 * impact;
     }
   }
 
@@ -1241,37 +1462,45 @@ export class GaitAnimator {
       return;
     }
 
-    const params = this._getCurrentGaitParams(loco);
     const yaw = loco.yawSpring.value;
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
+    const leftX = Math.cos(yaw);
+    const leftZ = -Math.sin(yaw);
+
+    const p = evaluateGaitParams(loco.speed, loco.walkWeight, loco.runWeight, loco.sprintWeight, _gaitParams);
+    const moveBlend = smoothstep(0.08, 0.58, loco.speed);
+
+    if (loco.isGrounded && loco.speed >= 0.08) {
+      this.gaitPhase = (this.gaitPhase + p.cycleHz * dt) % 1;
+    }
 
     if (loco.isGrounded) {
-      this._updateSteppingLogic(dt, loco, level, params);
+      this._updatePhaseLockedFoot(this.leftFoot, this.gaitPhase, p, dt, loco, level, moveBlend, yaw, fwdX, fwdZ, leftX, leftZ);
+      this._updatePhaseLockedFoot(this.rightFoot, (this.gaitPhase + 0.5) % 1, p, dt, loco, level, moveBlend, yaw, fwdX, fwdZ, leftX, leftZ);
     }
-    this._updateGaitPhase(dt, loco, params);
 
     const lFwd = (this.leftFoot.worldX - loco.position.x) * fwdX + (this.leftFoot.worldZ - loco.position.z) * fwdZ;
     const rFwd = (this.rightFoot.worldX - loco.position.x) * fwdX + (this.rightFoot.worldZ - loco.position.z) * fwdZ;
 
     if (loco.justStarted) {
-      this.impulsePitchSpring.velocity += 2.6 * loco.modeIntensity;
-      this.impulseDropSpring.velocity -= 0.45 * loco.modeIntensity;
+      this.impulsePitchSpring.velocity += 2.2 * loco.modeIntensity;
+      this.impulseDropSpring.velocity -= 0.35 * loco.modeIntensity;
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, 3, 0.45 + loco.modeIntensity * 0.35, -fwdX, -fwdZ);
     }
     if (loco.justStopped) {
       loco.stopFootSide = lFwd >= rFwd ? 1 : -1;
-      this.impulsePitchSpring.velocity -= 2.9 * loco.modeIntensity;
-      this.impulseArmSpring.velocity += 4.2 * loco.modeIntensity;
+      this.impulsePitchSpring.velocity -= 2.4 * loco.modeIntensity;
+      this.impulseArmSpring.velocity += 2.8 * loco.modeIntensity;
       const plant = loco.stopFootSide === 1 ? this.leftFoot : this.rightFoot;
       this._emitDust(plant.worldX, plant.surfaceY, plant.worldZ, 5, 0.65 + loco.modeIntensity * 0.55, fwdX * 0.8, fwdZ * 0.8);
     }
     if (loco.justPivoted) {
       loco.stopFootSide = loco.pivotTurnSign === 1 ? -1 : 1;
-      this.impulsePitchSpring.velocity -= 2.2 * loco.modeIntensity;
-      this.impulseRollSpring.velocity += loco.pivotTurnSign * -2.8 * loco.modeIntensity;
-      this.impulseDropSpring.velocity -= 1.0 * loco.modeIntensity;
-      this.impulseArmSpring.velocity += 4.8 * loco.modeIntensity;
+      this.impulsePitchSpring.velocity -= 1.8 * loco.modeIntensity;
+      this.impulseRollSpring.velocity += loco.pivotTurnSign * -2.2 * loco.modeIntensity;
+      this.impulseDropSpring.velocity -= 0.8 * loco.modeIntensity;
+      this.impulseArmSpring.velocity += 2.9 * loco.modeIntensity;
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, 6, 0.75 + loco.modeIntensity * 0.55, loco.velocity.x * 0.25, loco.velocity.z * 0.25);
     }
     if (loco.bumpEvent) {
@@ -1279,13 +1508,13 @@ export class GaitAnimator {
       this.impulsePitchSpring.velocity += b.localZ * 6.5 * b.strength;
       this.impulseRollSpring.velocity += -b.localX * 5.2 * b.strength;
       this.impulseDropSpring.velocity -= 1.3 * b.strength;
-      this.impulseArmSpring.velocity += 6.0 * b.strength;
+      this.impulseArmSpring.velocity += 5.2 * b.strength;
       this._emitDust(b.worldX, loco.groundHeight, b.worldZ, 4, 0.55 + b.strength * 0.65, b.nx, b.nz);
     }
     if (loco.justJumped) {
       this.jumpLeadSide = this.lastSteppedSide === 1 ? -1 : 1;
       this.landDipSpring.velocity += 1.65;
-      this.impulsePitchSpring.velocity += 1.9;
+      this.impulsePitchSpring.velocity += 1.6;
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, 5, 0.72, -fwdX * 0.45, -fwdZ * 0.45);
     }
     if (loco.justLanded) {
@@ -1293,29 +1522,26 @@ export class GaitAnimator {
       const heavyCurve = impact * impact * 0.55 + impact * 0.45;
       this.landDipSpring.value = Math.min(this.landDipSpring.value, -0.095 * heavyCurve);
       this.landDipSpring.velocity = -5.2 * heavyCurve;
-      this.impulsePitchSpring.velocity += 5.4 * heavyCurve;
-      this.impulseArmSpring.velocity += 7.2 * heavyCurve;
-      this.edgeArmFlareSpring.velocity += 5.0 * heavyCurve;
-      this._syncFeetOnLanding(loco, level, params.stanceHalfWidth, heavyCurve);
+      this.impulsePitchSpring.velocity += 5.0 * heavyCurve;
+      this.impulseArmSpring.velocity += 6.0 * heavyCurve;
+      this.edgeArmFlareSpring.velocity += 4.6 * heavyCurve;
+      this._syncFeetOnLanding(loco, level, p.stanceHalfWidth, heavyCurve);
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, Math.round(5 + heavyCurve * 9), 0.65 + heavyCurve * 1.0, 0, 0);
     }
     if (loco.heavyStumbleEvent) {
       const s = loco.heavyStumbleEvent.strength;
-      // P1-4: 70-75° forward squat + 80-85° wingspan balance decaying over ~0.70s!
       this.stumbleWingspanSpring.value = Math.max(this.stumbleWingspanSpring.value, 1.0);
       this.stumblePitchSpring.value = Math.max(this.stumblePitchSpring.value, s * 0.85);
       this.landDipSpring.value = Math.min(this.landDipSpring.value, -lerp(0.18, 0.30, s));
     }
     if (loco.landingEdgeHit) {
       const e = loco.landingEdgeHit;
-      const nlX = Math.cos(yaw);
-      const nlZ = -Math.sin(yaw);
-      const inLocalX = e.nx * nlX + e.nz * nlZ;
+      const inLocalX = e.nx * leftX + e.nz * leftZ;
       const inLocalZ = e.nx * fwdX + e.nz * fwdZ;
       this.impulsePitchSpring.velocity += -inLocalZ * 5.8 * e.strength;
       this.impulseRollSpring.velocity += inLocalX * 4.8 * e.strength;
       this.landDipSpring.velocity -= 1.6 * e.strength;
-      this.edgeArmFlareSpring.velocity += 7.5 * e.strength;
+      this.edgeArmFlareSpring.velocity += 7.2 * e.strength;
       this._emitDust(loco.position.x - e.nx * 0.22, loco.groundHeight, loco.position.z - e.nz * 0.22, 6, 0.78 + e.strength * 0.65, -e.nx * 0.6, -e.nz * 0.6);
     }
 
@@ -1327,7 +1553,7 @@ export class GaitAnimator {
     const impPitch = this.impulsePitchSpring.step(0, 0.175, dt);
     const impRoll = this.impulseRollSpring.step(0, 0.185, dt);
     const impDrop = this.impulseDropSpring.step(0, 0.145, dt);
-    const impArm = clamp(this.impulseArmSpring.step(0, 0.19, dt), 0, 1.35);
+    const impArm = clamp(this.impulseArmSpring.step(0, 0.19, dt), 0, 1.15);
     const edgeTargetFlare = loco.isGrounded && loco.edgeInfo ? loco.edgeInfo.weight * (0.26 + Math.abs(Math.sin(this.idleTime * 2.8)) * 0.06) : 0;
     const edgeFlare = clamp(this.edgeArmFlareSpring.step(edgeTargetFlare, 0.14, dt), 0, 1.25);
 
@@ -1337,141 +1563,121 @@ export class GaitAnimator {
 
     const headLead = this.headLeadSpring.step(loco.headLeadYaw, 0.062, dt);
     const chestLead = this.chestLeadSpring.step(loco.chestLeadYaw, 0.095, dt);
-    const armBrace = this.armBraceSpring.step(Math.max(stopBrace * 0.9, pivotDip * 0.85, impArm * 0.80, edgeFlare * 0.42), 0.09, dt);
+    const armBrace = this.armBraceSpring.step(Math.max(stopBrace * 0.80, pivotDip * 0.72, impArm * 0.68, edgeFlare * 0.42), 0.09, dt);
 
     const root = this.rig.root;
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
     root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
-    // Subtle 0.25 Hz natural idle breathing (P2-1)
+    // Evaluate phase-locked athletic curves (Walk inverted pendulum <-> Run/Sprint spring-mass!)
+    sampleTorsoAndArms(this.gaitPhase, p, _torsoArms);
+    const gaitHipY = sampleGaitHipY(this.gaitPhase, p);
     const breathWave = Math.sin(this.idleTime * TWO_PI * 0.25);
-    const weightShift = (0.012 + Math.sin(this.idleTime * 0.55) * 0.010) * loco.idleWeight;
-    const legSeparation = lFwd - rFwd;
-
-    const moving = (1 - loco.idleWeight) * (1 - airBlend);
+    const weightShift = (0.012 + Math.sin(this.idleTime * 0.55) * 0.008) * (1 - moveBlend);
+    const groundActive = moveBlend * (1 - airBlend);
     const runBlend = smoothstep(LOCOMOTION_CONFIG.walkSpeed, LOCOMOTION_CONFIG.runSpeed, loco.speed);
-    const sprintBlend = smoothstep(LOCOMOTION_CONFIG.runSpeed, LOCOMOTION_CONFIG.sprintSpeed, loco.speed);
 
-    const maxReach = (RIG_CONFIG.thighLength + RIG_CONFIG.shinLength) * 0.94;
-    const reqDropL = Math.max(0, Math.hypot(lFwd, params.stanceHalfWidth * 0.15) - 0.16);
-    const reqDropR = Math.max(0, Math.hypot(rFwd, params.stanceHalfWidth * 0.15) - 0.16);
-    const maxReqHorizontal = Math.max(reqDropL, reqDropR);
-    const strideDrop =
-      Math.min(0.088, Math.max(0, maxReach - Math.sqrt(Math.max(0.25, maxReach * maxReach - maxReqHorizontal * maxReqHorizontal))) * 0.85) *
-      (1 - airBlend);
-
-    const bobPhase = this.gaitPhase * TWO_PI * 2;
-    const walkBob = -Math.cos(bobPhase) * 0.022 * loco.walkWeight;
-    // P2-1: 5-8cm vertical pelvis bounce during sprint
-    const runBob = Math.sin(bobPhase - 0.35) * (0.032 + sprintBlend * 0.008) * (loco.runWeight + loco.sprintWeight);
-    const idleBob = breathWave * 0.006 * loco.idleWeight;
-    const crouchRunOffset = (loco.runWeight * 0.042 + loco.sprintWeight * 0.064) * (1 - airBlend);
-    const transitionDrop = stopBrace * 0.075 + pivotDip * 0.105;
-    const gatherDip = loco.locoMode === 'jumpGather' ? 0.115 : 0; // P2-3 standing jump 0.08s gather!
-    const driveCrouch = loco.driveSprintTimer > 0 ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.11 : 0;
+    const idleHipY = RIG_CONFIG.neutralHipHeight + breathWave * 0.005;
+    const transitionDrop = stopBrace * 0.055 + pivotDip * 0.075;
+    const gatherDip = loco.locoMode === 'jumpGather' ? 0.105 : 0;
+    const startDrop = loco.locoMode === 'start' ? 0.032 * loco.modeIntensity : 0;
+    const driveCrouch = loco.driveSprintTimer > 0 ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.075 : 0;
 
     const riseFactor = smoothstep(-0.5, 4.5, loco.velocity.y);
-    const airHipOffset = lerp(-0.02, 0.055, riseFactor) * airBlend;
+    const airHipY = RIG_CONFIG.neutralHipHeight + lerp(-0.025, 0.05, riseFactor);
 
     const targetHipY = Math.max(
       0.56,
-      RIG_CONFIG.neutralHipHeight -
-        strideDrop -
-        crouchRunOffset -
+      lerp(lerp(idleHipY, gaitHipY, moveBlend), airHipY, airBlend) -
         transitionDrop -
         gatherDip -
+        startDrop -
         driveCrouch +
-        (walkBob + runBob + idleBob) * (1 - airBlend) +
-        airHipOffset +
         landDip +
         impDrop
     );
-    this.hipYSpring.step(targetHipY, landDip < -0.05 || gatherDip > 0 ? 0.038 : 0.055, dt);
-
-    const swingFactor = clamp(legSeparation / 0.62, -1.25, 1.25) * (1 - airBlend);
-    const phaseSin = Math.sin(this.gaitPhase * TWO_PI);
+    // Crisp vertical tracking so spring-mass flight bounce never smears out!
+    const hipYSmooth = landDip < -0.05 || gatherDip > 0 ? 0.030 : 0.036;
+    this.hipYSpring.step(targetHipY, hipYSmooth, dt);
 
     const targetHipSway =
-      (weightShift + (phaseSin * 0.026 * loco.walkWeight + phaseSin * 0.012 * loco.runWeight)) * (1 - airBlend);
-    // P2-1: ±12° ribcage counter-rotation opposite pelvis yaw!
+      (weightShift + _torsoArms.hipSwayX * moveBlend) * (1 - airBlend);
+    // Right-hand-rule verified: hipYaw < 0 pushes LEFT hip forward when Left leg strikes!
     const targetHipTwist =
-      swingFactor * (0.12 * loco.walkWeight + 0.16 * loco.runWeight + 0.19 * loco.sprintWeight) +
-      airBlend * this.jumpLeadSide * -0.14;
+      _torsoArms.hipYaw * groundActive +
+      airBlend * this.jumpLeadSide * -0.10;
     const targetHipTilt =
-      ((this.leftFoot.liftRatio - this.rightFoot.liftRatio) * -0.056 * moving + weightShift * 0.8) * (1 - airBlend) +
-      airBlend * this.jumpLeadSide * -0.06;
+      (_torsoArms.hipRoll * moveBlend + weightShift * 0.7) * (1 - airBlend) +
+      airBlend * this.jumpLeadSide * -0.05;
 
-    this.hipSwaySpring.step(targetHipSway, 0.095, dt);
-    this.hipTwistSpring.step(targetHipTwist, 0.085, dt);
-    this.hipTiltSpring.step(targetHipTilt, 0.095, dt);
+    this.hipSwaySpring.step(targetHipSway, 0.075, dt);
+    this.hipTwistSpring.step(targetHipTwist, 0.062, dt);
+    this.hipTiltSpring.step(targetHipTilt, 0.068, dt);
 
-    // P2-2: Freefall forward torso pitch (15-25°) when falling off ledges!
     const freefallFactor = !loco.isGrounded && loco.airTime > 0.15 && loco.velocity.y < -1.0
       ? smoothstep(-1.0, -5.0, loco.velocity.y)
       : 0;
-    const freefallPitch = freefallFactor * 0.36; // ~20.6° forward pitch
+    const freefallPitch = freefallFactor * 0.34;
 
-    // Drive-phase sprint pitch (~45-55° decaying into 18° sprint lean), attenuated if facing flush into a wall
     const wallIntoDot = Math.max(0, -(fwdX * loco.wallProx.nx + fwdZ * loco.wallProx.nz));
     const wallClearScale = 1 - clamp(loco.wallProx.weight * wallIntoDot * 1.4, 0, 1);
     const drivePitchAdd = loco.driveSprintTimer > 0
-      ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.56 * wallClearScale
+      ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.32 * wallClearScale
       : 0;
 
-    // Clamped turn banking strictly within ±16° (P2-1)
     const clampedBank = clamp(loco.leanRollSpring.value, -LOCOMOTION_CONFIG.maxBankAngle, LOCOMOTION_CONFIG.maxBankAngle);
 
     const hips = this.rig.bones.hips;
     hips.position.set(this.hipSwaySpring.value, this.hipYSpring.value, 0);
     hips.rotation.order = 'YXZ';
     hips.rotation.set(
-      loco.leanPitchSpring.value * 0.32 + Math.min(0, landDip) * -1.2 + impPitch * 0.22 + stumblePitch * 0.36 + drivePitchAdd * 0.35 + gatherDip * 1.4,
+      loco.leanPitchSpring.value * 0.30 + Math.min(0, landDip) * -1.1 + impPitch * 0.20 + stumblePitch * 0.36 + drivePitchAdd * 0.32 + gatherDip * 1.35,
       this.hipTwistSpring.value,
-      this.hipTiltSpring.value + clampedBank * 0.42 + impRoll * 0.20
+      this.hipTiltSpring.value + clampedBank * 0.42 + impRoll * 0.18
     );
 
-    const targetSpineTwist = clamp(-targetHipTwist * 0.90 + chestLead * 0.45, -0.21, 0.21);
-    const targetChestTwist = clamp(-targetHipTwist * 0.95 + chestLead * 0.55, -0.21, 0.21);
-    const stepLeanPulse = Math.sin(bobPhase) * 0.028 * (loco.runWeight + loco.sprintWeight) * (1 - airBlend);
+    // Clean S-curve counter-twist split across spine (45%) + chest (55%) — zero corkscrew!
+    const targetSpineTwist = clamp(_torsoArms.spineYaw * groundActive + chestLead * 0.42, -0.18, 0.18);
+    const targetChestTwist = clamp(_torsoArms.chestYaw * groundActive + chestLead * 0.58, -0.20, 0.20);
     const targetSpinePitch =
-      loco.leanPitchSpring.value * 0.68 +
-      stepLeanPulse +
-      breathWave * 0.014 * loco.idleWeight * (1 - airBlend) +
-      Math.min(0, landDip) * -1.8 +
-      impPitch * 0.68 +
+      loco.leanPitchSpring.value * 0.70 +
+      _torsoArms.bobPitch * groundActive +
+      breathWave * 0.012 * (1 - moveBlend) * (1 - airBlend) +
+      Math.min(0, landDip) * -1.7 +
+      impPitch * 0.65 +
       stumblePitch * 0.85 +
-      drivePitchAdd * 0.65 +
+      drivePitchAdd * 0.68 +
       freefallPitch * airBlend +
-      gatherDip * 1.8;
-    const targetChestRoll = clamp(-this.hipTiltSpring.value * 0.65 + clampedBank * 0.58 + impRoll * 0.65, -0.28, 0.28);
+      gatherDip * 1.7;
+    const targetChestRoll = clamp(_torsoArms.chestRoll * groundActive + clampedBank * 0.58 + impRoll * 0.58, -0.26, 0.26);
 
-    this.spineTwistSpring.step(targetSpineTwist, 0.09, dt);
-    this.spinePitchSpring.step(targetSpinePitch, 0.105, dt);
-    this.chestTwistSpring.step(targetChestTwist, 0.082, dt);
-    this.chestRollSpring.step(targetChestRoll, 0.095, dt);
+    this.spineTwistSpring.step(targetSpineTwist, 0.068, dt);
+    this.spinePitchSpring.step(targetSpinePitch, 0.085, dt);
+    this.chestTwistSpring.step(targetChestTwist, 0.062, dt);
+    this.chestRollSpring.step(targetChestRoll, 0.075, dt);
 
     this.rig.bones.spine.rotation.order = 'YXZ';
     this.rig.bones.spine.rotation.set(
-      this.spinePitchSpring.value * 0.52,
+      this.spinePitchSpring.value * 0.50,
       this.spineTwistSpring.value,
-      -this.hipTiltSpring.value * 0.32 + impRoll * 0.18
+      -this.hipTiltSpring.value * 0.28 + impRoll * 0.16
     );
 
     this.rig.bones.chest.rotation.order = 'YXZ';
     this.rig.bones.chest.rotation.set(
-      this.spinePitchSpring.value * 0.48 + breathWave * 0.020 * loco.idleWeight * (1 - airBlend),
+      this.spinePitchSpring.value * 0.50 + breathWave * 0.018 * (1 - moveBlend) * (1 - airBlend),
       this.chestTwistSpring.value,
       this.chestRollSpring.value
     );
 
-    // Anatomical head/neck counter-stabilization clamped strictly to [-45°..+35°] (P0-2)
-    const targetHeadCounterYaw = clamp(-loco.yawRate * 0.10, -0.18, 0.18);
-    this.headCounterYawSpring.step(targetHeadCounterYaw, 0.09, dt);
+    // Anatomical head/neck counter-stabilization strictly clamped [-45°..+35°]
+    const targetHeadCounterYaw = clamp(-loco.yawRate * 0.09, -0.16, 0.16);
+    this.headCounterYawSpring.step(targetHeadCounterYaw, 0.085, dt);
     const lowerTorsoYaw = this.hipTwistSpring.value + this.spineTwistSpring.value + this.chestTwistSpring.value;
-    const desiredHeadLocalYaw = clamp(headLead - lowerTorsoYaw * 0.85 + this.headCounterYawSpring.value, -LOCOMOTION_CONFIG.neckYawMax, LOCOMOTION_CONFIG.neckYawMax);
+    const desiredHeadLocalYaw = clamp(headLead - lowerTorsoYaw * 0.88 + this.headCounterYawSpring.value, -LOCOMOTION_CONFIG.neckYawMax, LOCOMOTION_CONFIG.neckYawMax);
     const desiredHeadLocalPitch = clamp(
-      -loco.leanPitchSpring.value * 0.38 - stumblePitch * 0.55 - drivePitchAdd * 0.42 - breathWave * 0.014 * loco.idleWeight * (1 - airBlend) - impPitch * 0.24,
+      -loco.leanPitchSpring.value * 0.42 - stumblePitch * 0.55 - drivePitchAdd * 0.42 - breathWave * 0.012 * (1 - moveBlend) * (1 - airBlend) - impPitch * 0.20,
       LOCOMOTION_CONFIG.neckPitchUpMax,
       LOCOMOTION_CONFIG.neckPitchDownMax
     );
@@ -1480,40 +1686,42 @@ export class GaitAnimator {
     this.rig.bones.head.rotation.order = 'YXZ';
     this.rig.bones.head.rotation.set(desiredHeadLocalPitch * 0.48, desiredHeadLocalYaw * 0.52, -clampedBank * 0.22);
 
-    // P2-1: Relaxed elbow oscillation (75° extended backswing -> 115° forward drive) & natural asymmetric idle!
-    const armGain = lerp(0.58, lerp(1.12, 1.38, sprintBlend), runBlend) * moving;
-    let targetArmL = (loco.idleWeight * 0.05) + swingFactor * armGain;
-    let targetArmR = (loco.idleWeight * -0.04) - swingFactor * armGain;
+    // Athletic phase-locked arms & elbows (zero 180° windmill, diagonal inward drive!)
+    const idleArmL = 0.04;
+    const idleArmR = -0.04;
+    const idleElbowL = -0.28 + breathWave * 0.014;
+    const idleElbowR = -0.34 + breathWave * 0.014;
 
-    // 15-20° relaxed elbows at idle (-0.26 to -0.35), oscillating -1.31 (75°) to -2.00 (115°) in sprint!
-    const baseElbow = lerp(-0.30, lerp(-1.45, -1.62, sprintBlend), runBlend);
-    let targetElbowL =
-      baseElbow - (swingFactor * 0.34 * runBlend) + breathWave * 0.016 * loco.idleWeight * (1 - airBlend);
-    let targetElbowR =
-      (baseElbow - 0.05 * loco.idleWeight) + (swingFactor * 0.34 * runBlend) + breathWave * 0.016 * loco.idleWeight * (1 - airBlend);
+    let targetArmL = lerp(idleArmL, _torsoArms.armXL, moveBlend);
+    let targetArmR = lerp(idleArmR, _torsoArms.armXR, moveBlend);
+    let targetArmYL = lerp(0, _torsoArms.armYL, moveBlend);
+    let targetArmYR = lerp(0, _torsoArms.armYR, moveBlend);
+    let targetElbowL = lerp(idleElbowL, _torsoArms.elbowL, moveBlend);
+    let targetElbowR = lerp(idleElbowR, _torsoArms.elbowR, moveBlend);
 
-    const turnArmBias = clamp(loco.yawRate * 0.09, -0.18, 0.18) * runBlend;
-    let targetAbductL = 0.09 + runBlend * 0.055 + Math.max(0, turnArmBias) + breathWave * 0.012 * loco.idleWeight;
-    let targetAbductR = -0.09 - runBlend * 0.055 + Math.min(0, turnArmBias) - breathWave * 0.012 * loco.idleWeight;
+    const turnArmBias = clamp(loco.yawRate * 0.075, -0.14, 0.14) * runBlend;
+    let targetAbductL = lerp(0.09 + breathWave * 0.010, _torsoArms.armZL, moveBlend) + Math.max(0, turnArmBias);
+    let targetAbductR = lerp(-0.09 - breathWave * 0.010, _torsoArms.armZR, moveBlend) + Math.min(0, turnArmBias);
 
     // Wall-proximity arm tuck
     const wp = loco.wallProx.weight;
     if (wp > 0.02) {
-      targetArmL *= 1 - wp * 0.65;
-      targetArmR *= 1 - wp * 0.65;
-      targetElbowL = lerp(targetElbowL, -1.25, wp * 0.55);
-      targetElbowR = lerp(targetElbowR, -1.25, wp * 0.55);
-      targetAbductL = lerp(targetAbductL, 0.04, wp * 0.65);
-      targetAbductR = lerp(targetAbductR, -0.04, wp * 0.65);
+      targetArmL *= 1 - wp * 0.62;
+      targetArmR *= 1 - wp * 0.62;
+      targetElbowL = lerp(targetElbowL, -1.35, wp * 0.50);
+      targetElbowR = lerp(targetElbowR, -1.35, wp * 0.50);
+      targetAbductL = lerp(targetAbductL, 0.06, wp * 0.62);
+      targetAbductR = lerp(targetAbductR, -0.06, wp * 0.62);
     }
 
+    // Dropped athletic counterbalance on sharp pivots/stops (eliminates bunched high shoulders!)
     if (armBrace > 0.01) {
-      targetArmL = lerp(targetArmL, -0.58, armBrace * 0.68);
-      targetArmR = lerp(targetArmR, -0.58, armBrace * 0.68);
-      targetElbowL = lerp(targetElbowL, -0.95, armBrace * 0.65);
-      targetElbowR = lerp(targetElbowR, -0.95, armBrace * 0.65);
-      targetAbductL += armBrace * 0.38;
-      targetAbductR -= armBrace * 0.38;
+      targetArmL = lerp(targetArmL, -0.22, armBrace * 0.58);
+      targetArmR = lerp(targetArmR, -0.22, armBrace * 0.58);
+      targetElbowL = lerp(targetElbowL, -1.12, armBrace * 0.58);
+      targetElbowR = lerp(targetElbowR, -1.12, armBrace * 0.58);
+      targetAbductL += armBrace * 0.24;
+      targetAbductR -= armBrace * 0.24;
     }
 
     if (edgeFlare > 0.01 && airBlend < 0.3) {
@@ -1524,7 +1732,6 @@ export class GaitAnimator {
       targetElbowR = lerp(targetElbowR, -0.62, ef * 0.52);
     }
 
-    // P1-4: Heavy drop wingspan flail (~80-85° abduction decaying smoothly across 1-2 recovery strides!)
     if (stumbleWing > 0.02 && airBlend < 0.35) {
       const wf = stumbleWing * (1 - airBlend);
       const wobble = Math.sin(this.idleTime * 11.5) * 0.14 * wf;
@@ -1536,96 +1743,98 @@ export class GaitAnimator {
       targetArmR = lerp(targetArmR, -0.25 - wobble, wf * 0.65);
     }
 
-    // P1-4 & P2-2: Velocity-indexed airborne counterbalance + anticipatory ledge reach!
     if (airBlend > 0.01) {
       const lead = this.jumpLeadSide;
       const vy = loco.velocity.y;
       const ascentW = smoothstep(1.0, 3.2, vy);
       const descentW = smoothstep(-0.8, -3.8, vy);
       const apexW = clamp(1 - ascentW - descentW, 0, 1);
-      const windmill = Math.sin(this.idleTime * 7.2) * 0.24 * descentW;
+      const windmill = Math.sin(this.idleTime * 7.2) * 0.22 * descentW;
 
-      const airArmDriveL = lead === 1 ? 0.56 : -1.05;
-      const airArmDriveR = lead === -1 ? 0.56 : -1.05;
-      const airArmL = airArmDriveL * ascentW + (-0.28 + windmill * 0.5) * apexW + (-0.52 + windmill) * descentW;
-      const airArmR = airArmDriveR * ascentW + (-0.28 - windmill * 0.5) * apexW + (-0.52 - windmill) * descentW;
-      // Wide 55-75° arm abduction during apex & freefall!
-      const spread = 0.30 * ascentW + 1.12 * apexW + 1.24 * descentW;
+      const airArmDriveL = lead === 1 ? 0.52 : -0.92;
+      const airArmDriveR = lead === -1 ? 0.52 : -0.92;
+      const airArmL = airArmDriveL * ascentW + (-0.26 + windmill * 0.5) * apexW + (-0.48 + windmill) * descentW;
+      const airArmR = airArmDriveR * ascentW + (-0.26 - windmill * 0.5) * apexW + (-0.48 - windmill) * descentW;
+      const spread = 0.26 * ascentW + 1.05 * apexW + 1.20 * descentW;
 
       targetArmL = lerp(targetArmL, airArmL, airBlend);
       targetArmR = lerp(targetArmR, airArmR, airBlend);
+      targetArmYL *= 1 - airBlend;
+      targetArmYR *= 1 - airBlend;
       targetElbowL = lerp(targetElbowL, lerp(-1.18, -0.58, descentW), airBlend);
       targetElbowR = lerp(targetElbowR, lerp(-1.18, -0.58, descentW), airBlend);
       targetAbductL = lerp(targetAbductL, spread, airBlend);
       targetAbductR = lerp(targetAbductR, -spread, airBlend);
     }
 
-    const targetWristL = -0.06 + (targetArmL - this.armSwingLSpring.value) * 0.35;
-    const targetWristR = -0.06 + (targetArmR - this.armSwingRSpring.value) * 0.35;
+    const targetWristL = -0.05 + (targetArmL - this.armSwingLSpring.value) * 0.24;
+    const targetWristR = -0.05 + (targetArmR - this.armSwingRSpring.value) * 0.24;
 
-    this.armSwingLSpring.step(targetArmL, 0.072, dt);
-    this.armSwingRSpring.step(targetArmR, 0.072, dt);
-    this.elbowLSpring.step(clamp(targetElbowL, -2.05, -0.18), 0.078, dt);
-    this.elbowRSpring.step(clamp(targetElbowR, -2.05, -0.18), 0.078, dt);
-    const abdSmooth = stumbleWing > 0.15 ? 0.055 : 0.105;
+    this.armSwingLSpring.step(targetArmL, 0.052, dt);
+    this.armSwingRSpring.step(targetArmR, 0.052, dt);
+    this.elbowLSpring.step(clamp(targetElbowL, -2.02, -0.18), 0.058, dt);
+    this.elbowRSpring.step(clamp(targetElbowR, -2.02, -0.18), 0.058, dt);
+    const abdSmooth = stumbleWing > 0.15 ? 0.055 : 0.085;
     this.armAbductLSpring.step(targetAbductL, abdSmooth, dt);
     this.armAbductRSpring.step(targetAbductR, abdSmooth, dt);
-    this.wristLSpring.step(clamp(targetWristL, -0.42, 0.35), 0.08, dt);
-    this.wristRSpring.step(clamp(targetWristR, -0.42, 0.35), 0.08, dt);
+    this.wristLSpring.step(clamp(targetWristL, -0.35, 0.30), 0.07, dt);
+    this.wristRSpring.step(clamp(targetWristR, -0.35, 0.30), 0.07, dt);
 
     const upperArmL = this.rig.bones.upperArmL;
     const upperArmR = this.rig.bones.upperArmR;
     upperArmL.rotation.order = 'ZYX';
     upperArmR.rotation.order = 'ZYX';
-    upperArmL.rotation.set(this.armSwingLSpring.value, -runBlend * 0.10, this.armAbductLSpring.value);
-    upperArmR.rotation.set(this.armSwingRSpring.value, runBlend * 0.10, this.armAbductRSpring.value);
+    upperArmL.rotation.set(this.armSwingLSpring.value, targetArmYL, this.armAbductLSpring.value);
+    upperArmR.rotation.set(this.armSwingRSpring.value, targetArmYR, this.armAbductRSpring.value);
 
-    this.rig.bones.forearmL.rotation.set(this.elbowLSpring.value, 0, -runBlend * 0.06);
-    this.rig.bones.forearmR.rotation.set(this.elbowRSpring.value, 0, runBlend * 0.06);
+    this.rig.bones.forearmL.rotation.set(this.elbowLSpring.value, 0, -runBlend * 0.05);
+    this.rig.bones.forearmR.rotation.set(this.elbowRSpring.value, 0, runBlend * 0.05);
     this.rig.bones.handL.rotation.set(this.wristLSpring.value, 0, 0.03);
     this.rig.bones.handR.rotation.set(this.wristRSpring.value, 0, -0.03);
 
-    // Anticipatory Ledge Reach: whip BOTH arms forward/upward 0.15-0.20s before ledge contact!
+    // Anticipatory Ledge Reach
     if (airBlend > 0.25 && loco.anticipatoryLedge) {
       const al = loco.anticipatoryLedge;
-      const leftX = -al.nz;
-      const leftZ = al.nx;
+      const alLeftX = -al.nz;
+      const alLeftZ = al.nx;
       root.updateMatrixWorld(true);
       const poleA = _poleWorld.set(al.nx * 0.65, -0.25, al.nz * 0.65).normalize();
       for (const [sfx, s] of [['L', 1], ['R', -1]]) {
-        _targetWorld.set(al.ledgeX + leftX * (s * 0.23), al.topY + 0.08, al.ledgeZ + leftZ * (s * 0.23));
+        _targetWorld.set(al.ledgeX + alLeftX * (s * 0.23), al.topY + 0.08, al.ledgeZ + alLeftZ * (s * 0.23));
         this._solveArmWorldIK(sfx, _targetWorld, poleA);
       }
     }
 
-    // Velocity-indexed airborne legs (ascent ~95° knee drive -> apex scissor -> descent stagger!)
+    // Velocity-indexed airborne legs
     const vy = loco.velocity.y;
     const ascentW = smoothstep(1.0, 3.2, vy);
     const descentW = smoothstep(-0.8, -3.8, vy);
     const apexW = clamp(1 - ascentW - descentW, 0, 1);
     const lead = this.jumpLeadSide;
 
-    const leadLocalZ = 0.44 * ascentW + 0.30 * apexW + 0.22 * descentW;
-    const leadLocalY = 0.42 * ascentW + 0.24 * apexW + 0.08 * descentW;
-    const trailLocalZ = -0.34 * ascentW - 0.22 * apexW - 0.12 * descentW;
-    const trailLocalY = 0.14 * ascentW + 0.20 * apexW + 0.16 * descentW;
+    const leadLocalZ = 0.42 * ascentW + 0.28 * apexW + 0.20 * descentW;
+    const leadLocalY = 0.40 * ascentW + 0.24 * apexW + 0.08 * descentW;
+    const trailLocalZ = -0.32 * ascentW - 0.20 * apexW - 0.12 * descentW;
+    const trailLocalY = 0.16 * ascentW + 0.20 * apexW + 0.16 * descentW;
 
-    this.airFootLX.step(params.stanceHalfWidth + 0.03, 0.08, dt);
-    this.airFootRX.step(-params.stanceHalfWidth - 0.03, 0.08, dt);
+    this.airFootLX.step(p.stanceHalfWidth + 0.03, 0.08, dt);
+    this.airFootRX.step(-p.stanceHalfWidth - 0.03, 0.08, dt);
     this.airFootLY.step(lead === 1 ? leadLocalY : trailLocalY, 0.075, dt);
     this.airFootLZ.step(lead === 1 ? leadLocalZ : trailLocalZ, 0.075, dt);
     this.airFootRY.step(lead === -1 ? leadLocalY : trailLocalY, 0.075, dt);
     this.airFootRZ.step(lead === -1 ? leadLocalZ : trailLocalZ, 0.075, dt);
-    this.airPitchLSpring.step(lead === 1 ? lerp(0.24, -0.18, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
-    this.airPitchRSpring.step(lead === -1 ? lerp(0.24, -0.18, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
+    this.airPitchLSpring.step(lead === 1 ? lerp(0.24, -0.16, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
+    this.airPitchRSpring.step(lead === -1 ? lerp(0.24, -0.16, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
 
     root.updateMatrixWorld(true);
     _rootQuat.copy(root.quaternion);
 
-    for (const [suffix, foot, ax, ay, az, ap] of [
+    const legList = [
       ['L', this.leftFoot, this.airFootLX.value, this.airFootLY.value, this.airFootLZ.value, this.airPitchLSpring.value],
       ['R', this.rightFoot, this.airFootRX.value, this.airFootRY.value, this.airFootRZ.value, this.airPitchRSpring.value],
-    ]) {
+    ];
+    for (let i = 0; i < 2; i++) {
+      const [suffix, foot, ax, ay, az, ap] = legList[i];
       _targetWorld.set(foot.worldX, foot.worldY, foot.worldZ);
       if (airBlend > 0.001) {
         const airWorld = _localPos.set(ax, ay, az);

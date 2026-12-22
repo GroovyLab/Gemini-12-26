@@ -14,13 +14,13 @@ const _basis = new THREE.Matrix4();
  * Smoothly compresses reach beyond `softRatio` of max limb length
  * so IK knees never pop violently into full straight lock.
  */
-function softClampReach(rawDist, maxLen, softRatio = 0.935) {
+function softClampReach(rawDist, maxLen, softRatio = 0.968) {
   const softStart = maxLen * softRatio;
   if (rawDist <= softStart) return rawDist;
   const maxReach = maxLen * 0.995;
   const span = maxReach - softStart;
   const excess = rawDist - softStart;
-  return softStart + span * (1 - Math.exp(-excess / (span * 0.85)));
+  return softStart + span * (1 - Math.exp(-excess / (span * 0.72)));
 }
 
 /**
