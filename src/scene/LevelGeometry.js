@@ -618,6 +618,7 @@ export class LevelGeometry {
     let hitNx = 0;
     let hitNz = 0;
     let maxPen = 0;
+    let maxHitHeight = 0;
 
     for (let i = 0; i < this.boxes.length; i++) {
       const b = this.boxes[i];
@@ -654,6 +655,7 @@ export class LevelGeometry {
           pos.z += nz * push;
         }
         hit = true;
+        if (b.height > maxHitHeight) maxHitHeight = b.height;
         if (push > maxPen) {
           maxPen = push;
           hitNx = nx;
@@ -680,6 +682,7 @@ export class LevelGeometry {
         pos.x += nx * push;
         pos.z += nz * push;
         hit = true;
+        if (surfH > maxHitHeight) maxHitHeight = surfH;
         if (push > maxPen) {
           maxPen = push;
           hitNx = nx;
@@ -688,6 +691,6 @@ export class LevelGeometry {
       }
     }
 
-    return { hit, nx: hitNx, nz: hitNz, depth: maxPen };
+    return { hit, nx: hitNx, nz: hitNz, depth: maxPen, height: maxHitHeight };
   }
 }

@@ -140,6 +140,9 @@ export class GaitAnimator {
     this.rig = rig;
     this.onDustEvent = null;
     this.ragdoll = new ActiveRagdoll();
+    this._boundSolveArmIK = this._solveArmWorldIK.bind(this);
+    this._edgeGrabInfo = { ledgeX: 0, ledgeZ: 0, nx: 0, nz: 1, topY: 0, grip: 0 };
+    this._wallContactInfo = { wallX: 0, wallZ: 0, nx: 0, nz: 1 };
 
     this.leftFoot = createFootState(1, RIG_CONFIG.hipHalfWidth);
     this.rightFoot = createFootState(-1, -RIG_CONFIG.hipHalfWidth);
@@ -954,99 +957,184 @@ export class GaitAnimator {
   // Dedicated Multi-Beat Traversal Animators (Sections 2, 4, 5)
   // ------------------------------------------------------------------
 
-  /** Tier 2: Anchored Side Speed-Vault (0.52s, hand IK locked [0.15, 0.65], 55° tilt, 85° free arm) */
+  /** Tier 2: Athletic Speed Vault (lateral whip + palm fulcrum) & Kong Two-Hand Dive Vault */
   _animateVault(loco, level) {
     const p = loco.parkour;
+    const isKong = p.vaultStyle === 'kong';
     const t = clamp(loco.modeTimer / Math.max(0.01, loco.modeDuration), 0, 1);
     const yaw = loco.yawSpring.value;
     const root = this.rig.root;
     const h = p.handSide;
-    const cfg = TRAVERSAL_CONFIG.vault;
+    const leftX = -p.nz;
+    const leftZ = p.nx;
+    const jolt = this.parkourJoltSpring.value;
 
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
     root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
-    const jolt = this.parkourJoltSpring.value;
-    const hipY = sampleCurve([
-      [0.00, 0.86], [0.18, 0.82], [0.46, 0.86], [0.76, 0.84], [1.00, 0.80]
-    ], t) + jolt * 0.075;
-    const hipPitch = sampleCurve([
-      [0.00, 0.24], [0.22, 0.48], [0.55, 0.56], [0.85, 0.48], [1.00, 0.42]
-    ], t);
-    const hipRoll = h * sampleCurve([
-      [0.00, 0.0], [0.22, 0.48], [0.48, cfg.torsoTilt], [0.72, 0.52], [1.00, 0.08]
-    ], t);
-    const hipYaw = -h * sampleCurve([
-      [0.00, 0.0], [0.30, 0.34], [0.58, 0.26], [1.00, 0.0]
-    ], t);
+    if (isKong) {
+      // --- KONG / TWO-HAND DIVE VAULT (sprint into solid waist-high box) ---
+      const hipY = sampleCurve([
+        [0.00, 0.86], [0.18, 0.68], [0.44, 0.72], [0.68, 0.80], [1.00, 0.86],
+      ], t) + jolt * 0.05;
+      const hipPitch = sampleCurve([
+        [0.00, 0.34], [0.22, 0.86], [0.48, 0.74], [0.76, 0.42], [1.00, 0.26],
+      ], t);
+      const spinePitch = sampleCurve([
+        [0.00, 0.30], [0.24, 0.56], [0.54, 0.32], [0.80, 0.24], [1.00, 0.18],
+      ], t);
 
-    this.rig.bones.hips.position.set(-h * sampleCurve([[0, 0], [0.48, 0.14], [1, 0]], t), hipY, 0);
-    this.rig.bones.hips.rotation.order = 'YXZ';
-    this.rig.bones.hips.rotation.set(hipPitch, hipYaw, hipRoll);
-    this.rig.bones.spine.rotation.set(0.24, h * 0.16, -hipRoll * 0.30);
-    this.rig.bones.chest.rotation.set(0.20, h * 0.20, -hipRoll * 0.24);
-    root.updateMatrixWorld(true);
+      this.rig.bones.hips.position.set(0, hipY, 0);
+      this.rig.bones.hips.rotation.order = 'YXZ';
+      this.rig.bones.hips.rotation.set(hipPitch, 0, 0);
+      this.rig.bones.spine.rotation.order = 'YXZ';
+      this.rig.bones.spine.rotation.set(spinePitch * 0.55, 0, 0);
+      this.rig.bones.chest.rotation.order = 'YXZ';
+      this.rig.bones.chest.rotation.set(spinePitch * 0.45, 0, 0);
+      root.updateMatrixWorld(true);
 
-    // Look ahead past the barrier (clamped human limits!)
-    _lookWorld.set(p.landX - p.nx * 1.4, p.topY + 0.15, p.landZ - p.nz * 1.4);
-    this._applyNeckHeadLookAt(_lookWorld);
+      _lookWorld.set(p.landX - p.nx * 1.8, p.topY + 0.35, p.landZ - p.nz * 1.8);
+      this._applyNeckHeadLookAt(_lookWorld);
 
-    const plantSuffix = h === 1 ? 'L' : 'R';
-    const freeSuffix = h === 1 ? 'R' : 'L';
-    const [ikStart, ikEnd] = cfg.handIkWindow;
-    const plantBlend = t < ikStart
-      ? smoothstep(0.0, ikStart, t)
-      : t > ikEnd
-        ? 1 - smoothstep(ikEnd, Math.min(0.95, ikEnd + 0.22), t)
-        : 1;
+      // Twin palms lock dead-still onto box front lip [0.14..0.54], then snap push downward
+      const armPole = _poleWorld.set(p.nx * 0.72, -0.32, p.nz * 0.72).normalize();
+      const palmBlend = t < 0.15
+        ? smoothstep(0.0, 0.15, t)
+        : t > 0.52
+          ? 1 - smoothstep(0.52, 0.72, t)
+          : 1;
+      for (const [sfx, s] of [['L', 1], ['R', -1]]) {
+        const hx = p.wallX - p.nx * 0.16 + leftX * (s * 0.26);
+        const hz = p.wallZ - p.nz * 0.16 + leftZ * (s * 0.26);
+        const surf = level ? level.sampleLedgeSurface(hx, hz, p.topY) : { y: p.topY };
+        if (palmBlend > 0.08) {
+          _targetWorld.set(hx, surf.y + 0.045 + (1 - palmBlend) * 0.20, hz);
+          this._solveArmWorldIK(sfx, _targetWorld, armPole);
+          const wristSnap = t < 0.46 ? -0.78 * palmBlend : lerp(-0.78, 0.28, (t - 0.46) / 0.26);
+          this.rig.bones[`hand${sfx}`].rotation.set(wristSnap, 0, 0);
+        } else {
+          const u = this.rig.bones[`upperArm${sfx}`];
+          u.rotation.order = 'ZYX';
+          u.rotation.set(t < 0.2 ? -1.15 : -0.45, 0, s * 0.18);
+          this.rig.bones[`forearm${sfx}`].rotation.set(t < 0.2 ? -0.65 : -1.25, 0, 0);
+          this.rig.bones[`hand${sfx}`].rotation.set(-0.08, 0, 0);
+        }
+      }
 
-    const handSurf = level ? level.sampleLedgeSurface(p.handAnchorX, p.handAnchorZ, p.topY) : { y: p.topY };
-    const armPole = _poleWorld.set(p.nx * 0.55, -0.30, p.nz * 0.55).normalize();
-    if (plantBlend > 0.06) {
-      const target = _targetWorld.set(p.handAnchorX, handSurf.y + 0.045 + (1 - plantBlend) * 0.22, p.handAnchorZ);
-      this._solveArmWorldIK(plantSuffix, target, armPole);
-      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.72 * plantBlend, 0, 0);
+      // Tight knee tuck straight BETWEEN the arms -> athletic landing split!
+      root.updateMatrixWorld(true);
+      const leadSfx = h === 1 ? 'L' : 'R';
+      const trailSfx = h === 1 ? 'R' : 'L';
+      const kneePole = _poleL.set(0, 0.28, 0.96).applyQuaternion(root.quaternion).normalize();
+      const leadZ = sampleCurve([[0.0, 0.20], [0.22, -0.30], [0.50, 0.24], [0.76, 0.34], [1.0, 0.22]], t);
+      const leadY = sampleCurve([[0.0, 0.14], [0.22, 0.56], [0.48, 0.68], [0.74, 0.36], [1.0, 0.09]], t);
+      _targetWorld.set(h * 0.11, leadY, leadZ);
+      root.localToWorld(_targetWorld);
+      this._solveLegWorldIKCustomPole(leadSfx, _targetWorld, kneePole, lerp(0.55, -0.04, t), yaw, 0, 0);
+
+      const trailZ = sampleCurve([[0.0, -0.26], [0.24, -0.40], [0.54, 0.12], [0.80, 0.06], [1.0, -0.22]], t);
+      const trailY = sampleCurve([[0.0, 0.12], [0.24, 0.58], [0.52, 0.64], [0.78, 0.34], [1.0, 0.16]], t);
+      _targetWorld.set(-h * 0.11, trailY, trailZ);
+      root.localToWorld(_targetWorld);
+      this._solveLegWorldIKCustomPole(trailSfx, _targetWorld, kneePole, lerp(0.62, 0.28, t), yaw, 0, 0);
     } else {
-      const upper = this.rig.bones[`upperArm${plantSuffix}`];
-      upper.rotation.order = 'ZYX';
-      upper.rotation.set(-0.65, 0, h * 0.24);
-      this.rig.bones[`forearm${plantSuffix}`].rotation.set(-1.10, 0, 0);
-      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.10, 0, 0);
+      // --- SPEED VAULT (single-hand fulcrum + lateral parallel whip + sprint split touchdown) ---
+      const hipY = sampleCurve([
+        [0.00, 0.86], [0.16, 0.62], [0.44, 0.62], [0.74, 0.80], [1.00, 0.86],
+      ], t) + jolt * 0.04;
+      const hipPitch = sampleCurve([
+        [0.00, 0.24], [0.20, 0.56], [0.48, 0.60], [0.76, 0.36], [1.00, 0.22],
+      ], t);
+      const hipRoll = -h * sampleCurve([
+        [0.00, 0.0], [0.18, 0.56], [0.46, 0.92], [0.70, 0.46], [1.00, 0.04],
+      ], t);
+      const hipYaw = -h * sampleCurve([
+        [0.00, 0.0], [0.24, 0.30], [0.52, 0.24], [0.84, 0.04], [1.00, 0.0],
+      ], t);
+      const sideDir = -h;
+
+      this.rig.bones.hips.position.set(sideDir * sampleCurve([[0, 0], [0.44, 0.12], [1, 0]], t), hipY, 0);
+      this.rig.bones.hips.rotation.order = 'YXZ';
+      this.rig.bones.hips.rotation.set(hipPitch, hipYaw, hipRoll);
+      this.rig.bones.spine.rotation.order = 'YXZ';
+      this.rig.bones.spine.rotation.set(0.18, h * 0.14, -hipRoll * 0.22);
+      this.rig.bones.chest.rotation.order = 'YXZ';
+      this.rig.bones.chest.rotation.set(0.16, h * 0.16, -hipRoll * 0.16);
+      root.updateMatrixWorld(true);
+
+      _lookWorld.set(p.landX - p.nx * 1.8, p.topY + 0.25, p.landZ - p.nz * 1.8);
+      this._applyNeckHeadLookAt(_lookWorld);
+
+      const plantSuffix = h === 1 ? 'L' : 'R';
+      const freeSuffix = h === 1 ? 'R' : 'L';
+      const plantBlend = t < 0.14
+        ? smoothstep(0.0, 0.14, t)
+        : t > 0.50
+          ? 1 - smoothstep(0.50, 0.70, t)
+          : 1;
+
+      const handSurf = level ? level.sampleLedgeSurface(p.handAnchorX, p.handAnchorZ, p.topY) : { y: p.topY };
+      const armPole = _poleWorld.set(p.nx * 0.65, -0.28, p.nz * 0.65).normalize();
+      if (plantBlend > 0.06) {
+        _targetWorld.set(p.handAnchorX, handSurf.y + 0.045 + (1 - plantBlend) * 0.22, p.handAnchorZ);
+        this._solveArmWorldIK(plantSuffix, _targetWorld, armPole);
+        const wristFlick = t < 0.44 ? -0.76 * plantBlend : lerp(-0.76, 0.26, (t - 0.44) / 0.24);
+        this.rig.bones[`hand${plantSuffix}`].rotation.set(wristFlick, 0, 0);
+      } else {
+        const upper = this.rig.bones[`upperArm${plantSuffix}`];
+        upper.rotation.order = 'ZYX';
+        upper.rotation.set(t < 0.2 ? -0.72 : -0.35, 0, h * 0.22);
+        this.rig.bones[`forearm${plantSuffix}`].rotation.set(-1.12, 0, 0);
+        this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.08, 0, 0);
+      }
+
+      // Free arm sweeps proudly UP/OUT/FORWARD via world-space IK counterbalance (zero rail dip!)
+      const armFlare = sampleCurve([[0, 0.0], [0.22, 0.92], [0.54, 1.0], [0.84, 0.28], [1.0, 0.0]], t);
+      if (armFlare > 0.08) {
+        const freeSh = this.rig.bones[`shoulder${freeSuffix}`];
+        freeSh.getWorldPosition(_hipWorld);
+        const targetFreeX = _hipWorld.x + leftX * (sideDir * lerp(0.14, 0.44, armFlare)) - p.nx * lerp(0.12, 0.26, armFlare);
+        const targetFreeZ = _hipWorld.z + leftZ * (sideDir * lerp(0.14, 0.44, armFlare)) - p.nz * lerp(0.12, 0.26, armFlare);
+        const targetFreeY = Math.max(p.topY + 0.38 * armFlare, _hipWorld.y + lerp(-0.18, 0.16, armFlare));
+        const freePole = _poleL.set(leftX * sideDir * 0.85, 0.35, leftZ * sideDir * 0.85).normalize();
+        this._solveArmWorldIK(freeSuffix, _targetWorld.set(targetFreeX, targetFreeY, targetFreeZ), freePole);
+        this.rig.bones[`hand${freeSuffix}`].rotation.set(-0.12, 0, 0);
+      } else {
+        const freeUpper = this.rig.bones[`upperArm${freeSuffix}`];
+        freeUpper.rotation.order = 'ZYX';
+        freeUpper.rotation.set(-0.36, 0, sideDir * 0.16);
+        this.rig.bones[`forearm${freeSuffix}`].rotation.set(-1.18, 0, 0);
+        this.rig.bones[`hand${freeSuffix}`].rotation.set(-0.08, 0, 0);
+      }
+
+      // Lateral tucked leg whip with knee pole aligned OUTWARD along sideDir (zero twisting / barrier clipping!)
+      root.updateMatrixWorld(true);
+      const latWhip = Math.sin(clamp((t - 0.08) / 0.68, 0, 1) * Math.PI);
+      const poleSide = _poleL.set(sideDir * 0.72 * latWhip, 0.22 + 0.24 * latWhip, lerp(0.95, 0.54, latWhip)).applyQuaternion(root.quaternion).normalize();
+
+      const leadSfx = sideDir === 1 ? 'L' : 'R';
+      const trailSfx = sideDir === 1 ? 'R' : 'L';
+      const leadX = sideDir * sampleCurve([[0, 0.08], [0.20, 0.34], [0.44, 0.56], [0.72, 0.26], [1.0, 0.06]], t);
+      const leadY = sampleCurve([[0, 0.12], [0.20, 0.66], [0.44, 0.82], [0.68, 0.60], [0.84, 0.28], [1.0, 0.09]], t);
+      const leadZ = sampleCurve([[0, 0.22], [0.42, 0.16], [0.76, 0.28], [1.0, 0.22]], t);
+      _targetWorld.set(leadX, leadY, leadZ);
+      root.localToWorld(_targetWorld);
+      this._solveLegWorldIKCustomPole(leadSfx, _targetWorld, poleSide, lerp(0.32, -0.02, t), yaw, 0, 0);
+
+      const trailX = sideDir * sampleCurve([[0, -0.08], [0.26, 0.26], [0.50, 0.50], [0.74, 0.18], [1.0, -0.06]], t);
+      const trailY = sampleCurve([[0, 0.10], [0.24, 0.64], [0.48, 0.82], [0.68, 0.62], [0.84, 0.28], [1.0, 0.18]], t);
+      const trailZ = sampleCurve([[0, -0.22], [0.46, 0.04], [0.78, -0.08], [1.0, -0.24]], t);
+      _targetWorld.set(trailX, trailY, trailZ);
+      root.localToWorld(_targetWorld);
+      this._solveLegWorldIKCustomPole(trailSfx, _targetWorld, poleSide, lerp(0.45, 0.36, t), yaw, 0, 0);
     }
-
-    // Free arm abducted ~85° outward as rotational counterweight!
-    const freeUpper = this.rig.bones[`upperArm${freeSuffix}`];
-    freeUpper.rotation.order = 'ZYX';
-    const abd = cfg.freeArmAbduction * sampleCurve([[0, 0.25], [0.28, 0.95], [0.62, 1.0], [1.0, 0.35]], t);
-    freeUpper.rotation.set(sampleCurve([[0, 0.25], [0.42, -0.55], [1.0, 0.22]], t), 0, -h * abd);
-    this.rig.bones[`forearm${freeSuffix}`].rotation.set(sampleCurve([[0, -0.95], [0.50, -0.45], [1.0, -1.05]], t), 0, 0);
-
-    // Lateral tucked leg sweep to opposite side of planted hand!
-    const sideDir = -h;
-    const leadSfx = sideDir === 1 ? 'L' : 'R';
-    const trailSfx = sideDir === 1 ? 'R' : 'L';
-    root.updateMatrixWorld(true);
-
-    const leadX = sideDir * sampleCurve([[0, 0.10], [0.22, 0.34], [0.48, 0.62], [0.76, 0.32], [1.0, 0.10]], t);
-    const leadY = sampleCurve([[0, 0.10], [0.22, 0.38], [0.48, 0.56], [0.76, 0.28], [1.0, 0.12]], t);
-    const leadZ = sampleCurve([[0, 0.18], [0.48, 0.24], [0.82, 0.28], [1.0, 0.16]], t);
-    _targetWorld.set(leadX, leadY, leadZ);
-    root.localToWorld(_targetWorld);
-    this._solveLegWorldIK(leadSfx, _targetWorld, 0.22, yaw, 0, 0);
-
-    const trailX = sideDir * sampleCurve([[0, -0.10], [0.30, 0.20], [0.58, 0.52], [0.82, 0.22], [1.0, -0.08]], t);
-    const trailY = sampleCurve([[0, 0.08], [0.30, 0.26], [0.58, 0.50], [0.82, 0.24], [1.0, 0.08]], t);
-    const trailZ = sampleCurve([[0, -0.18], [0.54, 0.06], [1.0, -0.16]], t);
-    _targetWorld.set(trailX, trailY, trailZ);
-    root.localToWorld(_targetWorld);
-    this._solveLegWorldIK(trailSfx, _targetWorld, 0.34, yaw, 0, 0);
 
     if (this.rig.contactShadow) {
       const dist = loco.distanceToGround;
       this.rig.contactShadow.position.y = -dist + 0.008;
       this.rig.contactShadow.scale.setScalar(clamp(1.0 - dist * 0.22, 0.45, 1.0));
-      this.rig.contactShadow.material.opacity = clamp(1.0 - dist * 0.34, 0.25, 0.9);
+      this.rig.contactShadow.material.opacity = clamp(1.0 - dist * 0.34, 0.22, 0.9);
     }
   }
 
@@ -1068,35 +1156,32 @@ export class GaitAnimator {
     root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
-    // Tier-specific torso/hip profiles (stays crouched ~55° into sprint exit! Zero upright idle snap!)
-    let hipY = 0.85;
+    // Tier-specific torso/hip profiles — exits cleanly at 0.82–0.86m into our tall LocomotionGait sprint!
+    let hipY = 0.88;
     let hipPitch = 0.12;
     let hipRoll = 0;
     let spinePitch = 0.15;
     let hipSway = 0;
 
     if (p.tier === 'lowMantle') {
-      hipY = sampleCurve([[0.0, 0.84], [0.22, 0.72], [0.58, 0.68], [0.78, 0.70], [1.0, 0.76]], t) + jolt * 0.07;
-      hipPitch = sampleCurve([[0.0, 0.22], [0.35, 0.42], [0.68, 0.48], [1.0, 0.42]], t);
-      spinePitch = sampleCurve([[0.0, 0.20], [0.35, 0.44], [0.68, 0.56], [1.0, 0.52]], t); // ~55° crouched!
+      hipY = sampleCurve([[0.0, 0.86], [0.22, 0.78], [0.58, 0.76], [0.78, 0.80], [1.0, 0.86]], t) + jolt * 0.06;
+      hipPitch = sampleCurve([[0.0, 0.22], [0.35, 0.38], [0.68, 0.36], [1.0, 0.26]], t);
+      spinePitch = sampleCurve([[0.0, 0.20], [0.35, 0.38], [0.68, 0.38], [1.0, 0.28]], t);
       hipSway = side * sampleCurve([[0, 0], [0.45, 0.05], [1, 0]], t);
     } else if (p.tier === 'forearmSlam') {
-      // Heavy chest/forearm slam -> 0.32s sag -> leg straddle -> crouched sprint drive
-      hipY = sampleCurve([[0.0, 0.88], [0.14, 0.80], [0.34, 0.84], [0.58, 0.74], [0.76, 0.72], [1.0, 0.78]], t) + jolt * 0.11;
-      hipPitch = sampleCurve([[0.0, 0.14], [0.16, 0.34], [0.42, 0.22], [0.66, 0.46], [1.0, 0.42]], t);
-      spinePitch = sampleCurve([[0.0, 0.18], [0.16, 0.44], [0.44, 0.28], [0.68, 0.52], [1.0, 0.48]], t);
-      hipRoll = side * sampleCurve([[0, 0], [0.52, 0.10], [0.76, -0.08], [1, 0]], t);
+      hipY = sampleCurve([[0.0, 0.88], [0.14, 0.82], [0.34, 0.86], [0.58, 0.80], [0.76, 0.80], [1.0, 0.86]], t) + jolt * 0.10;
+      hipPitch = sampleCurve([[0.0, 0.14], [0.16, 0.32], [0.42, 0.20], [0.66, 0.36], [1.0, 0.26]], t);
+      spinePitch = sampleCurve([[0.0, 0.18], [0.16, 0.38], [0.44, 0.26], [0.68, 0.38], [1.0, 0.28]], t);
+      hipRoll = side * sampleCurve([[0, 0], [0.52, 0.10], [0.76, -0.06], [1, 0]], t);
     } else if (p.tier === 'midCatch') {
-      // Asymmetric hook + rapid knee hike
-      hipY = sampleCurve([[0.0, 0.86], [0.20, 0.82], [0.52, 0.78], [0.74, 0.74], [1.0, 0.80]], t) + jolt * 0.09;
-      hipPitch = sampleCurve([[0.0, 0.04], [0.32, 0.24], [0.65, 0.46], [1.0, 0.40]], t);
-      spinePitch = sampleCurve([[0.0, 0.06], [0.34, 0.28], [0.65, 0.50], [1.0, 0.46]], t);
+      hipY = sampleCurve([[0.0, 0.88], [0.20, 0.84], [0.52, 0.82], [0.74, 0.80], [1.0, 0.86]], t) + jolt * 0.08;
+      hipPitch = sampleCurve([[0.0, 0.04], [0.32, 0.22], [0.65, 0.36], [1.0, 0.24]], t);
+      spinePitch = sampleCurve([[0.0, 0.06], [0.34, 0.24], [0.65, 0.38], [1.0, 0.26]], t);
       hipSway = side * sampleCurve([[0, 0], [0.38, -0.045], [0.68, 0.05], [1, 0]], t);
     } else {
-      // overheadHang: straight-arm dead-hang sag -> wall-foot steps -> staggered rollover -> crouched top-out
-      hipY = sampleCurve([[0.0, 0.90], [0.18, 0.88], [0.36, 0.84], [0.64, 0.78], [0.80, 0.74], [1.0, 0.80]], t) + jolt * 0.12;
-      hipPitch = sampleCurve([[0.0, -0.06], [0.22, -0.08], [0.48, 0.24], [0.72, 0.44], [1.0, 0.38]], t);
-      spinePitch = sampleCurve([[0.0, -0.04], [0.24, -0.04], [0.50, 0.28], [0.74, 0.48], [1.0, 0.42]], t);
+      hipY = sampleCurve([[0.0, 0.90], [0.18, 0.88], [0.36, 0.86], [0.64, 0.82], [0.80, 0.80], [1.0, 0.86]], t) + jolt * 0.10;
+      hipPitch = sampleCurve([[0.0, -0.06], [0.22, -0.06], [0.48, 0.20], [0.72, 0.34], [1.0, 0.24]], t);
+      spinePitch = sampleCurve([[0.0, -0.04], [0.24, -0.04], [0.50, 0.24], [0.74, 0.36], [1.0, 0.26]], t);
       hipSway = side * sampleCurve([[0, 0], [0.48, 0.04], [0.70, -0.04], [1, 0]], t);
     }
 
@@ -1386,8 +1471,8 @@ export class GaitAnimator {
         this.deadBlender.triggerTransition(blendDur);
         // When exiting ground push-up back into standing/running, sync feet cleanly under hips
         if (this._lastMode === 'ragdoll' && loco.isGrounded) {
-          const p = this._getCurrentGaitParams(loco);
-          this._syncFeetOnLanding(loco, level, p.stanceHalfWidth, 0.35);
+          const gp = evaluateGaitParams(loco.speed, loco.walkWeight, loco.runWeight, loco.sprintWeight, _gaitParams);
+          this._syncFeetOnLanding(loco, level, gp.stanceHalfWidth, 0.30);
         }
       }
       this._lastMode = loco.locoMode;
@@ -1397,7 +1482,7 @@ export class GaitAnimator {
     if (loco.ragdollEvent) {
       const re = loco.ragdollEvent;
       this.ragdoll.triggerImpact(re);
-      this._emitDust(re.x, re.y, re.z, re.kind === 'ground' ? 8 : 6, 0.7 + re.strength * 0.75, re.nx * 0.55, re.nz * 0.55);
+      this._emitDust(re.x, re.y, re.z, re.kind === 'ground' ? 12 : 7, 0.78 + re.strength * 0.85, re.nx * 0.60, re.nz * 0.60);
     }
     if (loco.justVaulted && loco.parkour) {
       this._emitDust(loco.parkour.wallX, loco.parkour.topY, loco.parkour.wallZ, 4, 0.72, -loco.parkour.nx * 0.5, -loco.parkour.nz * 0.5);
@@ -1412,7 +1497,14 @@ export class GaitAnimator {
       const pi = loco.parkourImpact;
       const mult = pi.kind === 'catch' ? -6.2 : pi.kind === 'plant' ? -4.4 : -3.4;
       this.parkourJoltSpring.velocity += mult * pi.strength;
-      this._emitDust(pi.x, pi.y, pi.z, pi.kind === 'catch' ? 6 : 4, 0.55 + pi.strength * 0.75, pi.nx * 0.4, pi.nz * 0.4);
+      if (pi.kind === 'plant' && loco.parkour && loco.parkour.vaultStyle === 'kong') {
+        const lx = -pi.nz * 0.26;
+        const lz = pi.nx * 0.26;
+        this._emitDust(pi.x + lx, pi.y, pi.z + lz, 4, 0.62 + pi.strength * 0.5, pi.nx * 0.35, pi.nz * 0.35);
+        this._emitDust(pi.x - lx, pi.y, pi.z - lz, 4, 0.62 + pi.strength * 0.5, pi.nx * 0.35, pi.nz * 0.35);
+      } else {
+        this._emitDust(pi.x, pi.y, pi.z, pi.kind === 'catch' ? 6 : 4, 0.55 + pi.strength * 0.75, pi.nx * 0.4, pi.nz * 0.4);
+      }
     }
     this.parkourJoltSpring.step(0, 0.14, dt);
 
@@ -1429,11 +1521,38 @@ export class GaitAnimator {
       root.quaternion.copy(loco.quaternion);
       root.updateMatrixWorld(true);
 
-      this.ragdoll.step(dt, r.phase, r.slideVy, r.grip);
+      const getupT = r.phase === 'getup' ? clamp(r.phaseTimer / Math.max(0.1, r.settleDur), 0, 1) : 0;
+      this.ragdoll.step(dt, r.phase, r.slideVy, r.grip, getupT);
+
+      let edgeInfo = null;
+      if (r.kind === 'edge') {
+        edgeInfo = this._edgeGrabInfo;
+        edgeInfo.ledgeX = r.ledgeX;
+        edgeInfo.ledgeZ = r.ledgeZ;
+        edgeInfo.nx = r.wallNx;
+        edgeInfo.nz = r.wallNz;
+        edgeInfo.topY = r.topY;
+        edgeInfo.grip = r.grip;
+      }
+      let wallContact = null;
+      if (r.target) {
+        const wDist = (loco.position.x - r.wallX) * r.wallNx + (loco.position.z - r.wallZ) * r.wallNz;
+        if (r.kind === 'wall' || r.kind === 'edge' || wDist < 1.05) {
+          wallContact = this._wallContactInfo;
+          wallContact.wallX = r.wallX;
+          wallContact.wallZ = r.wallZ;
+          wallContact.nx = r.wallNx;
+          wallContact.nz = r.wallNz;
+        }
+      }
+      const needArmIK = r.kind === 'edge' || r.phase === 'getup';
       this.ragdoll.applyToRig(
         this.rig,
-        r.kind === 'edge' ? this._solveArmWorldIK.bind(this) : null,
-        r.kind === 'edge' ? { ledgeX: r.ledgeX, ledgeZ: r.ledgeZ, nx: r.wallNx, nz: r.wallNz, topY: r.topY, grip: r.grip } : null
+        needArmIK ? this._boundSolveArmIK : null,
+        edgeInfo,
+        wallContact,
+        loco.groundHeight,
+        level
       );
 
       if (this.rig.contactShadow) {

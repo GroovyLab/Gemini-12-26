@@ -359,27 +359,45 @@ export class LocomotionState {
     this._syncPlanarYaw(_eulerCheck.y);
   }
 
-  _beginVault(target) {
+  _beginVault(target, style = 'speed') {
     const cfg = TRAVERSAL_CONFIG.vault;
-    // Choose vault hand based on lateral approach or alternating alternation
+    const isKong = style === 'kong';
     const handSide = this._nextVaultHand;
     this._nextVaultHand = -this._nextVaultHand;
-    const entrySpeed = Math.max(4.4, this.speed);
+    const entrySpeed = Math.max(isKong ? 4.8 : 4.2, this.speed);
+    const dirX = -target.nx;
+    const dirZ = -target.nz;
+    let landX = isKong ? target.wallX + dirX * 0.96 : target.landX;
+    let landZ = isKong ? target.wallZ + dirZ * 0.96 : target.landZ;
+    if (isKong && target.box) {
+      const b = target.box;
+      const padX = (b.maxX - b.minX) > 0.90 ? 0.42 : (b.maxX - b.minX) * 0.35;
+      const padZ = (b.maxZ - b.minZ) > 0.90 ? 0.42 : (b.maxZ - b.minZ) * 0.35;
+      landX = clamp(landX, b.minX + padX, b.maxX - padX);
+      landZ = clamp(landZ, b.minZ + padZ, b.maxZ - padZ);
+    }
+    const landY = isKong ? target.topY : target.landY;
+    const retention = isKong ? 0.84 : 0.92;
     this.parkour = {
       ...target,
       tier: 'vault',
+      vaultStyle: style,
       startX: this.position.x,
       startY: this.position.y,
       startZ: this.position.z,
+      landX,
+      landZ,
+      landY,
       handSide,
       entrySpeed,
-      exitSpeed: Math.max(4.2, entrySpeed * cfg.exitSpeedRetention),
-      exitRetention: cfg.exitSpeedRetention,
-      earlyCancelT: cfg.earlyCancelT,
+      exitSpeed: Math.max(4.4, entrySpeed * retention),
+      exitRetention: retention,
+      earlyCancelT: isKong ? 0.82 : 0.80,
+      exitTorsoPitch: isKong ? 0.42 : 0.30,
     };
     this.locoMode = 'vault';
     this.modeTimer = 0;
-    this.modeDuration = cfg.duration;
+    this.modeDuration = isKong ? 0.56 : cfg.duration;
     this.isGrounded = false;
     this.velocity.y = 0;
     this.jumpBufferTimer = 0;
@@ -387,8 +405,9 @@ export class LocomotionState {
     this.jumpGatherTimer = 0;
     this.justVaulted = true;
     this._vaultPlantFired = false;
+    this._vaultPushFired = false;
     this.climbOrbitSide = handSide;
-    this._slerpYaw(Math.atan2(-target.nx, -target.nz), 0.04, 0.016);
+    this._slerpYaw(Math.atan2(dirX, dirZ), 0.04, 0.016);
   }
 
   _beginLedgeTraversal(target, tier) {
@@ -408,7 +427,7 @@ export class LocomotionState {
       maxSettleDrop: cfg.maxSettleDrop || 0.12,
       earlyCancelT: cfg.earlyCancelT || 0.78,
       exitRetention: cfg.exitSpeedRetention || 0.65,
-      exitTorsoPitch: cfg.exitTorsoPitch || 0.90,
+      exitTorsoPitch: 0.36,
       settleVel: Math.min(0, entryVy),
     };
     this._nextVaultHand = -this._nextVaultHand;
@@ -416,7 +435,6 @@ export class LocomotionState {
     this.modeTimer = 0;
     this.modeDuration = cfg.duration;
     this.isGrounded = false;
-    // Inherit incoming momentum metadata instead of hard-zeroing
     this.velocity.x = 0;
     this.velocity.y = 0;
     this.velocity.z = 0;
@@ -469,82 +487,100 @@ export class LocomotionState {
   }
 
   _exitToDriveSprint(p, dirX, dirZ, keepAirborne = false, exitY = null) {
-    const exitSpeed = Math.max(LOCOMOTION_CONFIG.runSpeed * 0.72, p.entrySpeed * p.exitRetention);
+    const exitSpeed = Math.max(LOCOMOTION_CONFIG.runSpeed * 0.78, p.entrySpeed * p.exitRetention);
     this.velocity.x = dirX * exitSpeed;
     this.velocity.z = dirZ * exitSpeed;
-    this.velocity.y = keepAirborne ? -1.2 : 0;
+    this.velocity.y = keepAirborne ? -1.4 : 0;
     if (exitY !== null) this.position.y = exitY;
     this.groundHeight = p.landY ?? p.topY;
     this.isGrounded = !keepAirborne;
     this.speed = exitSpeed;
-    this.driveSprintTimer = 0.36;
-    this.driveSprintPitch = p.exitTorsoPitch || 0.88;
+    this.driveSprintTimer = 0.28;
+    this.driveSprintPitch = p.exitTorsoPitch || 0.36;
     this.locoMode = keepAirborne ? 'air' : 'cruise';
     this.modeTimer = 0;
     this._parkourCooldown = 0.18;
     this.parkour = null;
-    this.leanPitchSpring.value = Math.max(this.leanPitchSpring.value, 0.38);
+    this.leanPitchSpring.value = Math.max(this.leanPitchSpring.value, 0.28);
     this._syncPlanarVel();
   }
 
   _stepVault(dt, mag) {
     this.modeTimer += dt;
     const p = this.parkour;
+    const isKong = p.vaultStyle === 'kong';
     const rawT = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
 
-    // Continuous athletic horizontal glide over the barrier
-    const horizT = rawT < 0.14
-      ? lerp(0.0, 0.12, smootherstep(rawT / 0.14))
-      : rawT < 0.82
-        ? lerp(0.12, 0.86, (rawT - 0.14) / 0.68)
-        : lerp(0.86, 1.0, smootherstep((rawT - 0.82) / 0.18));
+    // 4-beat horizontal progression: takeoff burst -> loaded palm glide -> pop acceleration -> touchdown
+    const horizT = rawT < 0.15
+      ? lerp(0.0, 0.16, smootherstep(rawT / 0.15))
+      : rawT < 0.50
+        ? lerp(0.16, 0.54, (rawT - 0.15) / 0.35)
+        : rawT < 0.80
+          ? lerp(0.54, 0.88, (rawT - 0.50) / 0.30)
+          : lerp(0.88, 1.0, smootherstep((rawT - 0.80) / 0.20));
 
     this.position.x = lerp(p.startX, p.landX, horizT);
     this.position.z = lerp(p.startZ, p.landZ, horizT);
 
-    // Low pelvis clearance above hand anchor (spec: +0.35m peak, NOT +0.9m air-hop!)
-    // Since hips local Y during vault is ~0.88m, root.y peaks around topY - 0.50m
+    // Exact weight-bearing vault height: shoulder passes within 0.545m arm reach -> ~0.00m palm lock!
     const baseY = lerp(p.startY, p.landY, horizT);
-    const peakRootY = p.topY - 0.50;
-    const targetPeakOff = Math.max(0.08, peakRootY - baseY);
+    const peakRootY = isKong ? p.topY - 0.50 : p.topY - 0.52;
+    const targetPeakOff = Math.max(0.14, peakRootY - baseY);
     let yOff = 0;
-    if (rawT < 0.16) {
-      yOff = lerp(0, targetPeakOff * 0.35, smootherstep(rawT / 0.16));
-    } else if (rawT < 0.52) {
-      yOff = lerp(targetPeakOff * 0.35, targetPeakOff, Math.sin(((rawT - 0.16) / 0.36) * Math.PI * 0.5));
+    if (rawT < 0.18) {
+      yOff = lerp(0, targetPeakOff * 0.52, Math.sin((rawT / 0.18) * Math.PI * 0.5));
+    } else if (rawT < 0.48) {
+      yOff = lerp(targetPeakOff * 0.52, targetPeakOff, Math.sin(((rawT - 0.18) / 0.30) * Math.PI * 0.5));
     } else {
-      yOff = lerp(targetPeakOff, 0.0, smootherstep((rawT - 0.52) / 0.48));
+      // Gravity-like downward curve (accelerates gently into ball-of-foot sprint stride!)
+      const d = (rawT - 0.48) / 0.52;
+      yOff = targetPeakOff * (1 - d * d);
     }
-    this.position.y = baseY + yOff;
+    this.position.y = baseY + Math.max(0, yOff);
 
     const dirX = -p.nx;
     const dirZ = -p.nz;
-    const carrySpeed = p.exitSpeed * lerp(0.95, 1.0, rawT);
+    const speedPulse = rawT < 0.18 ? 1.04 : rawT < 0.46 ? 0.90 : 1.03;
+    const carrySpeed = p.exitSpeed * speedPulse;
     this.velocity.x = dirX * carrySpeed;
     this.velocity.z = dirZ * carrySpeed;
     this.velocity.y = 0;
     this.speed = carrySpeed;
-    this.distanceToGround = Math.max(0, this.position.y - p.landY);
+    this.distanceToGround = Math.max(0, this.position.y - (rawT < 0.52 ? p.topY : p.landY));
 
     this._slerpYaw(Math.atan2(dirX, dirZ), 0.08, dt);
-    this.leanPitchSpring.step(0.26 * Math.sin(rawT * Math.PI), 0.08, dt);
-    this.leanRollSpring.step(p.handSide * 0.14 * Math.sin(rawT * Math.PI), 0.08, dt);
+    this.leanPitchSpring.step((isKong ? 0.38 : 0.24) * Math.sin(rawT * Math.PI), 0.08, dt);
+    this.leanRollSpring.step(isKong ? 0 : p.handSide * 0.16 * Math.sin(rawT * Math.PI), 0.08, dt);
 
-    // Palm locks onto top barrier anchor -> tactile jolt & dust!
+    // Beat 2: hand(s) plant squarely onto top anchor
     if (!this._vaultPlantFired && rawT >= 0.15) {
       this._vaultPlantFired = true;
       this.parkourImpact = {
         kind: 'plant',
-        strength: 0.48,
-        x: p.handAnchorX,
+        strength: isKong ? 0.62 : 0.46,
+        x: isKong ? p.ledgeX : p.handAnchorX,
         y: p.topY,
-        z: p.handAnchorZ,
+        z: isKong ? p.ledgeZ : p.handAnchorZ,
+        nx: p.nx,
+        nz: p.nz,
+      };
+    }
+    // Beat 3: explosive palm push-off pop dust
+    if (!this._vaultPushFired && rawT >= 0.48) {
+      this._vaultPushFired = true;
+      this.parkourImpact = {
+        kind: 'footPlant',
+        strength: isKong ? 0.42 : 0.30,
+        x: isKong ? p.ledgeX : p.handAnchorX,
+        y: p.topY,
+        z: isKong ? p.ledgeZ : p.handAnchorZ,
         nx: p.nx,
         nz: p.nz,
       };
     }
 
-    // Early sprint-cancel exit retains 88% momentum right into an airborne stride or sprint!
+    // Seamless sprint-cancel retaining 84-92% speed directly into LocomotionGait!
     if (rawT >= p.earlyCancelT && mag > 0.2) {
       const airDrop = this.position.y - p.landY > 0.08;
       this._exitToDriveSprint(p, dirX, dirZ, airDrop, airDrop ? this.position.y : p.landY);
@@ -554,11 +590,12 @@ export class LocomotionState {
 
     if (rawT >= 1.0) {
       this._exitToDriveSprint(p, dirX, dirZ, false, p.landY);
+      // Light running touchdown (NO stiff heavy squat after a smooth vault!)
       this.justLanded = true;
-      this.landImpactSpeed = 4.6 + Math.min(2.0, Math.max(0, p.exitSpeed - 4.2) * 0.55);
-      this.landVerticalSpeed = 4.2;
+      this.landImpactSpeed = isKong ? 3.4 : 2.8;
+      this.landVerticalSpeed = 3.0;
       this.landHorizontalSpeed = p.exitSpeed;
-      this.lastLandStrength = clamp((this.landImpactSpeed - 1.8) / 9.0, 0.22, 0.85);
+      this.lastLandStrength = isKong ? 0.28 : 0.20;
     }
     this._updateWeights();
   }
@@ -689,8 +726,9 @@ export class LocomotionState {
     this.leanPitchSpring.step(rawT >= win2End ? 0.30 : 0.0, 0.10, dt);
     this.leanRollSpring.step(0, 0.10, dt);
 
-    // Early Sprint-Cancel Window (P1-1): exits crouched directly into sprint!
-    if (rawT >= p.earlyCancelT && mag > 0.2) {
+    // Early Sprint-Cancel Window (P1-1): exits crouched directly into sprint once solidly on roof!
+    const horizFromEdge = (this.position.x - p.ledgeX) * dirX + (this.position.z - p.ledgeZ) * dirZ;
+    if (rawT >= p.earlyCancelT && mag > 0.2 && horizFromEdge >= 0.08) {
       this._exitToDriveSprint(p, dirX, dirZ, false, p.topY);
       this._updateWeights();
       return;
@@ -827,7 +865,7 @@ export class LocomotionState {
 
     const impactDur = isEdge
       ? lerp(0.24, 0.34, clamp(strength, 0, 1))
-      : lerp(0.20, 0.30, clamp(strength, 0, 1));
+      : lerp(0.16, 0.24, clamp(strength, 0, 1));
     const settleDur = isEdge ? (target.tier === 'forearmSlam' ? 0.28 : 0.22) : 0.24;
 
     this.ragdoll = {
@@ -849,8 +887,8 @@ export class LocomotionState {
       ledgeZ: target ? target.ledgeZ : wallZ,
       topY: target ? target.topY : this.position.y + 1.5,
       grip: isEdge ? 0.22 : 0,
-      reboundVx: isEdge ? 0 : wallNx * lerp(0.9, 2.0, clamp(strength, 0, 1)),
-      reboundVz: isEdge ? 0 : wallNz * lerp(0.9, 2.0, clamp(strength, 0, 1)),
+      reboundVx: isEdge ? 0 : wallNx * lerp(1.4, 2.5, clamp(strength, 0, 1)),
+      reboundVz: isEdge ? 0 : wallNz * lerp(1.4, 2.5, clamp(strength, 0, 1)),
       slideVy: isEdge ? Math.max(-1.6, Math.min(0.4, impactVelY * 0.35)) : Math.max(-3.0, Math.min(0.8, impactVelY * 0.55)),
       fallSpeed: Math.abs(impactVelY),
       forwardSpeed: impactSpeed,
@@ -912,32 +950,33 @@ export class LocomotionState {
         r.topY - (r.tier === 'forearmSlam' ? 1.24 : r.tier === 'overheadHang' ? 1.68 : 1.42)
       );
 
-      // Keep root strictly outside wall plane (P0-3!) while dropping slightly under gravity
+      // Keep root strictly outside wall plane (P0-3!) with elastic gravity hang-tether!
       if (r.phase === 'impact') {
         const k = clamp(r.phaseTimer / r.impactDur, 0, 1);
         this.position.x = lerp(this.position.x, r.hangX, 1 - Math.exp(-16 * dt));
         this.position.z = lerp(this.position.z, r.hangZ, 1 - Math.exp(-16 * dt));
-        // Fall/sag down slightly into gravity hang before hands lock tight!
-        r.slideVy -= 15.5 * dt;
-        this.position.y = Math.max(hangY - 0.14, this.position.y + r.slideVy * dt);
-        r.grip = lerp(0.20, 0.65, smootherstep(k));
-        if (this.position.y <= hangY - 0.10) {
-          r.slideVy = Math.max(0, r.slideVy * -0.15);
-        }
+        r.grip = lerp(0.18, 0.72, smootherstep(k));
+        // Elastic damped tether pulls up progressively as hands latch onto the coping lip
+        const tetherK = lerp(12.0, 52.0, r.grip);
+        const tetherC = lerp(2.2, 8.8, r.grip);
+        const tetherAcc = (hangY - this.position.y) * tetherK - r.slideVy * tetherC - 13.5 * (1 - r.grip * 0.72);
+        r.slideVy = clamp(r.slideVy + tetherAcc * dt, -6.5, 3.0);
+        this.position.y = Math.max(hangY - 0.22, this.position.y + r.slideVy * dt);
         if (k >= 1.0) {
           r.phase = 'settle';
           r.phaseTimer = 0;
         }
       } else {
-        // Settle phase: hands tighten grip onto coping lip & pendulum calms before pull-up!
+        // Settle phase: hands lock asymmetrically & damped pendulum calms before pull-up!
         const k = clamp(r.phaseTimer / r.settleDur, 0, 1);
         this.position.x = lerp(this.position.x, r.hangX, 1 - Math.exp(-18 * dt));
         this.position.z = lerp(this.position.z, r.hangZ, 1 - Math.exp(-18 * dt));
-        this.position.y = expDamp(this.position.y, hangY, 10, dt);
-        r.grip = lerp(0.65, 1.0, smootherstep(k));
+        const tetherAcc = (hangY - this.position.y) * 58.0 - r.slideVy * 10.5;
+        r.slideVy += tetherAcc * dt;
+        this.position.y += r.slideVy * dt;
+        r.grip = lerp(0.72, 1.0, smootherstep(k));
 
         if (k >= 1.0) {
-          // Hand off seamlessly into the natural climb / mantle pull-up!
           const t = r.target;
           this.ragdoll = null;
           if (t.type === 'climb') {
@@ -961,12 +1000,14 @@ export class LocomotionState {
       return;
     }
 
-    // Wall slam -> Ragdoll falling/sliding -> catch & climb naturally OR ground sprawl + get up!
+    // Wall slam -> Ragdoll falling/sliding -> catch & climb naturally OR floor collapse + skid + 3-beat get-up!
     if (r.phase === 'impact' || r.phase === 'fall') {
-      // Gravity pulls ragdoll downward along the wall face (concrete friction dampens slightly)
-      r.slideVy = Math.max(-14.0, r.slideVy - 18.0 * dt);
-      r.reboundVx = expDamp(r.reboundVx, 0, 6.5, dt);
-      r.reboundVz = expDamp(r.reboundVz, 0, 6.5, dt);
+      // Gravity + subtle concrete wall-drag damping when sliding flush near wall
+      const nearWall = r.target && Math.hypot(this.position.x - r.hangX, this.position.z - r.hangZ) < 0.55;
+      const slideDrag = nearWall ? 4.2 : 0.35;
+      r.slideVy = Math.max(-14.0, r.slideVy - (18.5 - slideDrag) * dt);
+      r.reboundVx = expDamp(r.reboundVx, 0, 5.2, dt);
+      r.reboundVz = expDamp(r.reboundVz, 0, 5.2, dt);
 
       this.position.x += r.reboundVx * dt;
       this.position.z += r.reboundVz * dt;
@@ -982,7 +1023,7 @@ export class LocomotionState {
       }
 
       // Check if player wants to grab & climb AFTER the initial wall impact completes!
-      if (r.phase === 'fall' && r.timer >= r.impactDur + 0.14 && r.target && mag > 0.18 && r.slideVy > -8.5) {
+      if (r.phase === 'fall' && r.timer >= r.impactDur + 0.04 && r.target && mag > 0.18 && r.slideVy > -9.0) {
         const relH = r.target.topY - this.position.y;
         const canCatchClimb = r.target.box && r.target.box.climbable && relH > 0.9;
         const canCatchLedge = relH >= 0.95 && relH <= 2.75 && !r.target.isThinBarrier;
@@ -1005,30 +1046,33 @@ export class LocomotionState {
         }
       }
 
-      // Floor collision -> Ground active-ragdoll sprawl & push-up recovery!
+      // Floor collision -> real concrete sprawl, friction skid, bounce & 3-beat IK push-up recovery!
       if (this.position.y <= floorY && r.slideVy <= 0) {
+        const impactVy = Math.abs(r.slideVy);
         this.position.y = floorY;
         this.groundHeight = floorY;
         this.isGrounded = true;
         r.phase = 'getup';
         r.kind = 'ground';
         r.phaseTimer = 0;
-        r.settleDur = clamp(0.32 + Math.abs(r.slideVy) * 0.025, 0.34, 0.50);
+        r.settleDur = clamp(0.68 + impactVy * 0.032, 0.70, 0.96);
+        r.skidVx = r.reboundVx * 0.75;
+        r.skidVz = r.reboundVz * 0.75;
         r.reboundVx = 0;
         r.reboundVz = 0;
         r.slideVy = 0;
         this.ragdollEvent = {
           kind: 'ground',
-          strength: clamp(Math.abs(this.velocity.y) / 9.0, 0.38, 1.0),
+          strength: clamp(impactVy / 8.5, 0.42, 1.0),
           localNx: 0,
           localNz: 0,
-          fallSpeed: Math.abs(this.velocity.y),
-          forwardSpeed: 0,
+          fallSpeed: impactVy,
+          forwardSpeed: Math.hypot(r.skidVx, r.skidVz),
           x: this.position.x,
           y: floorY,
           z: this.position.z,
-          nx: 0,
-          nz: 1,
+          nx: r.wallNx,
+          nz: r.wallNz,
         };
       }
 
@@ -1042,12 +1086,21 @@ export class LocomotionState {
       return;
     }
 
-    // Ground push-up recovery phase ('getup')
+    // Ground collapse + friction skid -> 3-beat IK push-up recovery ('getup')
+    if (r.skidVx || r.skidVz) {
+      r.skidVx = expDamp(r.skidVx || 0, 0, 9.5, dt);
+      r.skidVz = expDamp(r.skidVz || 0, 0, 9.5, dt);
+      this.position.x += r.skidVx * dt;
+      this.position.z += r.skidVz * dt;
+      if (level) {
+        level.resolveHorizontalCollisions(this.position, c.collisionRadius, 0.25);
+      }
+    }
     this.position.y = floorY;
-    this.velocity.x = 0;
-    this.velocity.z = 0;
+    this.velocity.x = r.skidVx || 0;
+    this.velocity.z = r.skidVz || 0;
     this.velocity.y = 0;
-    this.speed = 0;
+    this.speed = Math.hypot(this.velocity.x, this.velocity.z);
     this.groundHeight = floorY;
     this.distanceToGround = 0;
 
@@ -1333,7 +1386,10 @@ export class LocomotionState {
       }
 
       if (wantsParkour || airAutoGrab) {
-        const target = level.findParkourTarget(this.position, probeX, probeZ, wantsParkour ? 1.25 : 0.85, {
+        const probeDist = wantsParkour
+          ? (this.isGrounded && horizSpeedNow >= 4.0 ? 1.75 : 1.25)
+          : 0.85;
+        const target = level.findParkourTarget(this.position, probeX, probeZ, probeDist, {
           isAirborne: !this.isGrounded,
           horizSpeed: horizSpeedNow,
           capsuleRadius: c.collisionRadius,
@@ -1342,10 +1398,14 @@ export class LocomotionState {
           if (target.type === 'autoStep' && this.isGrounded && !wantsParkour) {
             this.autoStepActive = true;
           } else if (target.type === 'vault' && wantsParkour) {
-            this._beginVault(target);
+            this._beginVault(target, 'speed');
             return;
           } else if (target.type === 'lowMantle' && wantsParkour) {
-            this._beginLedgeTraversal(target, 'lowMantle');
+            if (this.isGrounded && horizSpeedNow >= 4.2 && target.relHeight <= 1.15) {
+              this._beginVault(target, 'kong');
+            } else {
+              this._beginLedgeTraversal(target, 'lowMantle');
+            }
             return;
           } else if (target.type === 'forearmSlam' && (wantsParkour || airAutoGrab)) {
             if (!this.isGrounded && horizSpeedNow > 2.2) {
@@ -1573,8 +1633,10 @@ export class LocomotionState {
           }
         }
 
-        // Head-on airborne collision -> Active Ragdoll wall slam!
-        if (!this.isGrounded && !this._inWallContact && intoWallSpeed >= 1.55 && this._parkourCooldown <= 0) {
+        // Head-on airborne collision against chest/tall walls -> Active Ragdoll wall slam!
+        // Low steps, curbs, and waist rails (< 1.05m above feet) bump/slide cleanly instead of face-planting.
+        const wallRelH = col.height - this.position.y;
+        if (!this.isGrounded && !this._inWallContact && intoWallSpeed >= 1.55 && wallRelH >= 1.05 && this._parkourCooldown <= 0) {
           const hitTarget = level.findParkourTarget(this.position, -col.nx, -col.nz, 1.35, {
             isAirborne: true,
             horizSpeed: intoWallSpeed,
