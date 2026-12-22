@@ -150,7 +150,11 @@ export class FollowCamera {
     this.yawLagOffsetSpring.step(rawLag, 1 / c.turnYawLagSpeed, safeDt);
 
     // Climb Look-Ahead Orbit: +0.45m vertical offset + ±18° off-shoulder view over roof!
-    const isClimbing = loco && (loco.locoMode === 'climb' || isLedgeTraversalMode(loco.locoMode));
+    const isClimbing = loco && (
+      loco.locoMode === 'climb' ||
+      isLedgeTraversalMode(loco.locoMode) ||
+      (loco.locoMode === 'ragdoll' && loco.ragdoll && loco.ragdoll.kind === 'edge')
+    );
     const climbTargetH = isClimbing ? c.climbVerticalLookahead : 0;
     const climbTargetYaw = isClimbing && !isDragging
       ? (loco.climbOrbitSide || 1) * c.climbOrbitYawRad

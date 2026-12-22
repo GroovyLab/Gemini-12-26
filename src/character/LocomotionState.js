@@ -25,7 +25,7 @@ export function isLedgeTraversalMode(mode) {
 }
 
 export function isAnyParkourMode(mode) {
-  return mode === 'vault' || mode === 'climb' || isLedgeTraversalMode(mode);
+  return mode === 'vault' || mode === 'climb' || mode === 'ragdoll' || isLedgeTraversalMode(mode);
 }
 
 /**
@@ -100,6 +100,8 @@ export class LocomotionState {
     this.justMantled = false;
     this.justGrabbedWall = false;
     this.heavyStumbleEvent = null;
+    this.ragdoll = null;
+    this.ragdollEvent = null;
     this.parkourImpact = null;
     this.landingEdgeHit = null;
     this.landingRecoveryTimer = 0;
@@ -203,6 +205,8 @@ export class LocomotionState {
     this.justMantled = false;
     this.justGrabbedWall = false;
     this.heavyStumbleEvent = null;
+    this.ragdoll = null;
+    this.ragdollEvent = null;
     this.parkourImpact = null;
     this.landingEdgeHit = null;
     this.landingRecoveryTimer = 0;
@@ -657,6 +661,273 @@ export class LocomotionState {
     this._updateWeights();
   }
 
+  _beginRagdoll(target, kind, strength, impactVelX, impactVelY, impactVelZ) {
+    const c = LOCOMOTION_CONFIG;
+    const yaw = this.yawSpring.value;
+    const nlX = Math.cos(yaw);
+    const nlZ = -Math.sin(yaw);
+    const nfX = Math.sin(yaw);
+    const nfZ = Math.cos(yaw);
+
+    const wallNx = target ? target.nx : 0;
+    const wallNz = target ? target.nz : 1;
+    const wallX = target ? target.wallX : this.position.x;
+    const wallZ = target ? target.wallZ : this.position.z;
+    const hangX = target ? target.hangX : wallX + wallNx * c.wallStandOff;
+    const hangZ = target ? target.hangZ : wallZ + wallNz * c.wallStandOff;
+
+    const isEdge = kind === 'edge';
+    // Keep character outside the wall plane on impact (P0-3!)
+    if (target && !isEdge) {
+      this.position.x = hangX;
+      this.position.z = hangZ;
+    }
+
+    const localNx = wallNx * nlX + wallNz * nlZ;
+    const localNz = wallNx * nfX + wallNz * nfZ;
+    const impactSpeed = Math.hypot(impactVelX, impactVelZ);
+
+    const impactDur = isEdge
+      ? lerp(0.24, 0.34, clamp(strength, 0, 1))
+      : lerp(0.20, 0.30, clamp(strength, 0, 1));
+    const settleDur = isEdge ? (target.tier === 'forearmSlam' ? 0.28 : 0.22) : 0.24;
+
+    this.ragdoll = {
+      kind, // 'edge' | 'wall' | 'ground'
+      phase: 'impact', // 'impact' | 'fall' | 'settle' | 'getup'
+      timer: 0,
+      phaseTimer: 0,
+      impactDur,
+      settleDur,
+      target,
+      tier: target ? target.type : null,
+      wallNx,
+      wallNz,
+      wallX,
+      wallZ,
+      hangX,
+      hangZ,
+      ledgeX: target ? target.ledgeX : wallX,
+      ledgeZ: target ? target.ledgeZ : wallZ,
+      topY: target ? target.topY : this.position.y + 1.5,
+      grip: isEdge ? 0.22 : 0,
+      reboundVx: isEdge ? 0 : wallNx * lerp(0.9, 2.0, clamp(strength, 0, 1)),
+      reboundVz: isEdge ? 0 : wallNz * lerp(0.9, 2.0, clamp(strength, 0, 1)),
+      slideVy: isEdge ? Math.max(-1.6, Math.min(0.4, impactVelY * 0.35)) : Math.max(-3.0, Math.min(0.8, impactVelY * 0.55)),
+      fallSpeed: Math.abs(impactVelY),
+      forwardSpeed: impactSpeed,
+      strength: clamp(strength, 0.30, 1.0),
+      edgeStartY: this.position.y,
+    };
+
+    // Expose target so FollowCamera starts lifting smoothly on edge catch!
+    this.parkour = isEdge ? { ...target, startFromRagdoll: true } : null;
+    this.climbOrbitSide = this._nextVaultHand;
+    this.locoMode = 'ragdoll';
+    this.modeTimer = 0;
+    this.isGrounded = false;
+    this.velocity.x = this.ragdoll.reboundVx;
+    this.velocity.z = this.ragdoll.reboundVz;
+    this.velocity.y = this.ragdoll.slideVy;
+    this.jumpBufferTimer = 0;
+    this.coyoteTimer = 0;
+    this.jumpGatherTimer = 0;
+
+    this.ragdollEvent = {
+      kind,
+      strength: this.ragdoll.strength,
+      localNx,
+      localNz,
+      fallSpeed: Math.abs(impactVelY),
+      forwardSpeed: impactSpeed,
+      x: target ? target.wallX + wallNx * 0.06 : this.position.x,
+      y: isEdge ? target.topY : this.position.y + 1.05,
+      z: target ? target.wallZ + wallNz * 0.06 : this.position.z,
+      nx: wallNx,
+      nz: wallNz,
+    };
+  }
+
+  _stepRagdoll(dt, rawMove, level) {
+    const c = LOCOMOTION_CONFIG;
+    const r = this.ragdoll;
+    if (!r) {
+      this.locoMode = this.isGrounded ? 'idle' : 'air';
+      return;
+    }
+
+    r.timer += dt;
+    r.phaseTimer += dt;
+    this.modeTimer += dt;
+    const mag = rawMove.magnitude;
+
+    // Face loosely into the wall during impact/edge settle
+    if (r.target && r.phase !== 'getup') {
+      this._slerpYaw(Math.atan2(-r.wallNx, -r.wallNz), 0.14, dt);
+    }
+
+    const floorY = level ? level.getGroundHeightAt(this.position.x, this.position.z, Math.max(0.25, this.position.y), 0.35, 0.0) : 0;
+
+    if (r.kind === 'edge') {
+      const hangY = Math.max(
+        floorY + 0.05,
+        r.topY - (r.tier === 'forearmSlam' ? 1.24 : r.tier === 'overheadHang' ? 1.68 : 1.42)
+      );
+
+      // Keep root strictly outside wall plane (P0-3!) while dropping slightly under gravity
+      if (r.phase === 'impact') {
+        const k = clamp(r.phaseTimer / r.impactDur, 0, 1);
+        this.position.x = lerp(this.position.x, r.hangX, 1 - Math.exp(-16 * dt));
+        this.position.z = lerp(this.position.z, r.hangZ, 1 - Math.exp(-16 * dt));
+        // Fall/sag down slightly into gravity hang before hands lock tight!
+        r.slideVy -= 15.5 * dt;
+        this.position.y = Math.max(hangY - 0.14, this.position.y + r.slideVy * dt);
+        r.grip = lerp(0.20, 0.65, smootherstep(k));
+        if (this.position.y <= hangY - 0.10) {
+          r.slideVy = Math.max(0, r.slideVy * -0.15);
+        }
+        if (k >= 1.0) {
+          r.phase = 'settle';
+          r.phaseTimer = 0;
+        }
+      } else {
+        // Settle phase: hands tighten grip onto coping lip & pendulum calms before pull-up!
+        const k = clamp(r.phaseTimer / r.settleDur, 0, 1);
+        this.position.x = lerp(this.position.x, r.hangX, 1 - Math.exp(-18 * dt));
+        this.position.z = lerp(this.position.z, r.hangZ, 1 - Math.exp(-18 * dt));
+        this.position.y = expDamp(this.position.y, hangY, 10, dt);
+        r.grip = lerp(0.65, 1.0, smootherstep(k));
+
+        if (k >= 1.0) {
+          // Hand off seamlessly into the natural climb / mantle pull-up!
+          const t = r.target;
+          this.ragdoll = null;
+          if (t.type === 'climb') {
+            this._beginClimb({ ...t, startFromRagdoll: true });
+          } else {
+            const mappedTier = isLedgeTraversalMode(t.type) ? t.type : 'midCatch';
+            this._beginLedgeTraversal({ ...t, startFromRagdoll: true }, mappedTier);
+          }
+          this._updateWeights();
+          return;
+        }
+      }
+
+      this.velocity.x = 0;
+      this.velocity.z = 0;
+      this.velocity.y = r.slideVy;
+      this.speed = 0;
+      this.groundHeight = floorY;
+      this.distanceToGround = Math.max(0, this.position.y - floorY);
+      this._updateWeights();
+      return;
+    }
+
+    // Wall slam -> Ragdoll falling/sliding -> catch & climb naturally OR ground sprawl + get up!
+    if (r.phase === 'impact' || r.phase === 'fall') {
+      // Gravity pulls ragdoll downward along the wall face (concrete friction dampens slightly)
+      r.slideVy = Math.max(-14.0, r.slideVy - 18.0 * dt);
+      r.reboundVx = expDamp(r.reboundVx, 0, 6.5, dt);
+      r.reboundVz = expDamp(r.reboundVz, 0, 6.5, dt);
+
+      this.position.x += r.reboundVx * dt;
+      this.position.z += r.reboundVz * dt;
+      this.position.y += r.slideVy * dt;
+
+      if (level) {
+        level.resolveHorizontalCollisions(this.position, c.collisionRadius, 0.25);
+      }
+
+      if (r.phase === 'impact' && r.phaseTimer >= r.impactDur) {
+        r.phase = 'fall';
+        r.phaseTimer = 0;
+      }
+
+      // Check if player wants to grab & climb AFTER the initial wall impact completes!
+      if (r.phase === 'fall' && r.timer >= r.impactDur + 0.14 && r.target && mag > 0.18 && r.slideVy > -8.5) {
+        const relH = r.target.topY - this.position.y;
+        const canCatchClimb = r.target.box && r.target.box.climbable && relH > 0.9;
+        const canCatchLedge = relH >= 0.95 && relH <= 2.75 && !r.target.isThinBarrier;
+        if (canCatchLedge || canCatchClimb) {
+          const nextTarget = {
+            ...r.target,
+            type: canCatchLedge
+              ? (relH <= 1.55 ? 'forearmSlam' : relH <= 2.05 ? 'midCatch' : 'overheadHang')
+              : 'climb',
+            startFromRagdoll: true,
+          };
+          this.ragdoll = null;
+          if (nextTarget.type === 'climb') {
+            this._beginClimb(nextTarget);
+          } else {
+            this._beginLedgeTraversal(nextTarget, nextTarget.type);
+          }
+          this._updateWeights();
+          return;
+        }
+      }
+
+      // Floor collision -> Ground active-ragdoll sprawl & push-up recovery!
+      if (this.position.y <= floorY && r.slideVy <= 0) {
+        this.position.y = floorY;
+        this.groundHeight = floorY;
+        this.isGrounded = true;
+        r.phase = 'getup';
+        r.kind = 'ground';
+        r.phaseTimer = 0;
+        r.settleDur = clamp(0.32 + Math.abs(r.slideVy) * 0.025, 0.34, 0.50);
+        r.reboundVx = 0;
+        r.reboundVz = 0;
+        r.slideVy = 0;
+        this.ragdollEvent = {
+          kind: 'ground',
+          strength: clamp(Math.abs(this.velocity.y) / 9.0, 0.38, 1.0),
+          localNx: 0,
+          localNz: 0,
+          fallSpeed: Math.abs(this.velocity.y),
+          forwardSpeed: 0,
+          x: this.position.x,
+          y: floorY,
+          z: this.position.z,
+          nx: 0,
+          nz: 1,
+        };
+      }
+
+      this.velocity.x = r.reboundVx;
+      this.velocity.z = r.reboundVz;
+      this.velocity.y = r.slideVy;
+      this.speed = Math.hypot(r.reboundVx, r.reboundVz);
+      this.groundHeight = floorY;
+      this.distanceToGround = Math.max(0, this.position.y - floorY);
+      this._updateWeights();
+      return;
+    }
+
+    // Ground push-up recovery phase ('getup')
+    this.position.y = floorY;
+    this.velocity.x = 0;
+    this.velocity.z = 0;
+    this.velocity.y = 0;
+    this.speed = 0;
+    this.groundHeight = floorY;
+    this.distanceToGround = 0;
+
+    if (r.phaseTimer >= r.settleDur) {
+      this.ragdoll = null;
+      this.isGrounded = true;
+      this._parkourCooldown = 0.22;
+      if (mag > 0.2) {
+        this.driveSprintTimer = 0.28;
+        this.locoMode = 'cruise';
+      } else {
+        this.locoMode = 'idle';
+      }
+      this.modeTimer = 0;
+    }
+    this._updateWeights();
+  }
+
   _getAutoInput(dt) {
     this.autoTime += dt;
     const t = this.autoTime;
@@ -689,6 +960,7 @@ export class LocomotionState {
     this.justMantled = false;
     this.justGrabbedWall = false;
     this.heavyStumbleEvent = null;
+    this.ragdollEvent = null;
     this.parkourImpact = null;
     this.landingEdgeHit = null;
     this.didCatchLedge = false;
@@ -707,6 +979,10 @@ export class LocomotionState {
     const magRaw = rawMove.magnitude;
 
     // Handle active parkour modes first (with early sprint-cancel support!)
+    if (this.locoMode === 'ragdoll') {
+      this._stepRagdoll(dt, rawMove, level);
+      return;
+    }
     if (this.locoMode === 'vault') {
       this._stepVault(dt, magRaw);
       return;
@@ -800,16 +1076,32 @@ export class LocomotionState {
             this._beginLedgeTraversal(target, 'lowMantle');
             return;
           } else if (target.type === 'forearmSlam' && (wantsParkour || airAutoGrab)) {
-            this._beginLedgeTraversal(target, 'forearmSlam');
+            if (!this.isGrounded && horizSpeedNow > 2.2) {
+              this._beginRagdoll(target, 'edge', clamp(horizSpeedNow / 6.2, 0.55, 1.0), this.velocity.x, this.velocity.y, this.velocity.z);
+            } else {
+              this._beginLedgeTraversal(target, 'forearmSlam');
+            }
             return;
           } else if (target.type === 'midCatch' && (wantsParkour || airAutoGrab) && this.velocity.y < 2.8) {
-            this._beginLedgeTraversal(target, 'midCatch');
+            if (!this.isGrounded && (this.airTime > 0.08 || horizSpeedNow > 1.8)) {
+              this._beginRagdoll(target, 'edge', clamp(Math.hypot(horizSpeedNow, this.velocity.y) / 6.5, 0.45, 1.0), this.velocity.x, this.velocity.y, this.velocity.z);
+            } else {
+              this._beginLedgeTraversal(target, 'midCatch');
+            }
             return;
           } else if (target.type === 'overheadHang' && (wantsParkour || airAutoGrab) && this.velocity.y < 2.8) {
-            this._beginLedgeTraversal(target, 'overheadHang');
+            if (!this.isGrounded && (this.airTime > 0.08 || horizSpeedNow > 1.6)) {
+              this._beginRagdoll(target, 'edge', clamp(Math.hypot(horizSpeedNow, this.velocity.y) / 6.8, 0.45, 1.0), this.velocity.x, this.velocity.y, this.velocity.z);
+            } else {
+              this._beginLedgeTraversal(target, 'overheadHang');
+            }
             return;
           } else if (target.type === 'climb' && (wantsParkour || (airAutoGrab && target.box.climbable))) {
-            this._beginClimb(target);
+            if (!this.isGrounded && horizSpeedNow > 1.8) {
+              this._beginRagdoll(target, 'wall', clamp(horizSpeedNow / 6.0, 0.45, 1.0), this.velocity.x, this.velocity.y, this.velocity.z);
+            } else {
+              this._beginClimb(target);
+            }
             return;
           }
         }
@@ -984,6 +1276,32 @@ export class LocomotionState {
       const col = level.resolveHorizontalCollisions(this.position, c.collisionRadius, activeStepTol);
       if (col.hit) {
         const intoWallSpeed = -(this.velocity.x * col.nx + this.velocity.z * col.nz);
+        if (!this.isGrounded && !this._inWallContact && intoWallSpeed >= 1.55 && this._parkourCooldown <= 0) {
+          const hitTarget = level.findParkourTarget(this.position, -col.nx, -col.nz, 1.35, {
+            isAirborne: true,
+            horizSpeed: intoWallSpeed,
+            capsuleRadius: c.collisionRadius,
+          });
+          const str = clamp((intoWallSpeed - 1.0) / 5.5, 0.35, 1.0);
+          const fallbackTarget = hitTarget || {
+            type: 'wall',
+            box: null,
+            nx: col.nx,
+            nz: col.nz,
+            wallX: this.position.x - col.nx * c.collisionRadius,
+            wallZ: this.position.z - col.nz * c.collisionRadius,
+            hangX: this.position.x + col.nx * 0.08,
+            hangZ: this.position.z + col.nz * 0.08,
+            ledgeX: this.position.x - col.nx * c.collisionRadius,
+            ledgeZ: this.position.z - col.nz * c.collisionRadius,
+            topY: this.position.y + 3.0,
+            isThinBarrier: false,
+          };
+          this._beginRagdoll(fallbackTarget, 'wall', str, this.velocity.x, this.velocity.y, this.velocity.z);
+          this._inWallContact = true;
+          this._updateWeights();
+          return;
+        }
         if (!this._inWallContact && intoWallSpeed > 2.3 && this._bumpCooldown <= 0) {
           const strength = clamp((intoWallSpeed - 1.8) / 6.0, 0.25, 1.0);
           const yaw = this.yawSpring.value;
@@ -1193,11 +1511,12 @@ export class LocomotionState {
       : clamp(this.forwardSpeed * 0.032 - this.velocity.y * 0.014, -0.10, 0.28);
 
     // Prevent head/chest from leaning into solid concrete when standing/pressing face-first into a wall
+    let flushWallBlock = 0;
     if (this.wallProx.weight > 0.05) {
       const intoWall = -(fwdX * this.wallProx.nx + fwdZ * this.wallProx.nz);
       if (intoWall > 0.25 && rawPitch > 0) {
-        const block = clamp(this.wallProx.weight * intoWall * 1.4, 0, 1);
-        rawPitch *= 1 - block;
+        flushWallBlock = clamp(this.wallProx.weight * intoWall * 1.4, 0, 1);
+        rawPitch *= 1 - flushWallBlock;
       }
     }
 
@@ -1206,7 +1525,10 @@ export class LocomotionState {
       ? clamp(-this.yawRate * this.speed * c.bankPerYawVelSpeed, -c.maxBankAngle, c.maxBankAngle)
       : 0;
 
-    this.leanPitchSpring.step(clamp(rawPitch, c.maxBackLean, c.maxForwardLean), 0.13, dt);
+    this.leanPitchSpring.step(clamp(rawPitch, c.maxBackLean, c.maxForwardLean), flushWallBlock > 0.25 ? 0.045 : 0.13, dt);
+    if (flushWallBlock > 0.35 && this.leanPitchSpring.value > 0.04) {
+      this.leanPitchSpring.value = expDamp(this.leanPitchSpring.value, 0, 26, dt);
+    }
     this.leanRollSpring.step(rawRoll, 0.14, dt);
 
     this._updateWeights();
@@ -1235,6 +1557,11 @@ export class LocomotionState {
       this.activeLabel = this.locoMode === 'lowMantle' ? 'Low Mantle'
         : this.locoMode === 'forearmSlam' ? 'Forearm Catch'
         : this.locoMode === 'midCatch' ? 'Asymmetric Catch' : 'Dead-Hang Climb';
+      this.idleWeight = 0; this.walkWeight = 0; this.runWeight = 0; this.sprintWeight = 0;
+      return;
+    }
+    if (this.locoMode === 'ragdoll') {
+      this.activeLabel = 'Ragdoll';
       this.idleWeight = 0; this.walkWeight = 0; this.runWeight = 0; this.sprintWeight = 0;
       return;
     }

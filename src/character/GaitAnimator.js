@@ -12,6 +12,7 @@ import {
 import { GAIT_CONFIG, LOCOMOTION_CONFIG, RIG_CONFIG, TRAVERSAL_CONFIG } from './rigConfig.js';
 import { isAnyParkourMode, isLedgeTraversalMode } from './LocomotionState.js';
 import { solveTwoBoneIK } from './ik.js';
+import { ActiveRagdoll } from './ActiveRagdoll.js';
 
 const TWO_PI = Math.PI * 2;
 
@@ -102,6 +103,7 @@ export class GaitAnimator {
   constructor(rig) {
     this.rig = rig;
     this.onDustEvent = null;
+    this.ragdoll = new ActiveRagdoll();
 
     this.leftFoot = createFootState(1, RIG_CONFIG.hipHalfWidth);
     this.rightFoot = createFootState(-1, -RIG_CONFIG.hipHalfWidth);
@@ -222,6 +224,7 @@ export class GaitAnimator {
     this.parkourJoltSpring.reset(0);
     this.stumbleWingspanSpring.reset(0);
     this.stumblePitchSpring.reset(0);
+    this.ragdoll.reset();
 
     this.hipYSpring.reset(RIG_CONFIG.neutralHipHeight);
     this.hipSwaySpring.reset(0.012);
@@ -1086,17 +1089,29 @@ export class GaitAnimator {
   update(dt, loco, level) {
     this.idleTime += dt;
 
-    // Trigger quaternion cross-fade on mode switches involving parkour!
+    // Trigger quaternion cross-fade on mode switches involving parkour or ragdoll!
     if (this._lastMode !== loco.locoMode) {
       if (isAnyParkourMode(this._lastMode) || isAnyParkourMode(loco.locoMode)) {
         const cfg = TRAVERSAL_CONFIG[loco.locoMode] || TRAVERSAL_CONFIG[this._lastMode];
-        this._fadeDuration = cfg && cfg.blendSec ? cfg.blendSec : 0.22;
+        this._fadeDuration = this._lastMode === 'ragdoll' || loco.locoMode === 'ragdoll'
+          ? 0.28
+          : (cfg && cfg.blendSec ? cfg.blendSec : 0.22);
         this._capturePoseSnapshot();
+        // When exiting ground push-up back into standing/running, sync feet cleanly under hips
+        if (this._lastMode === 'ragdoll' && loco.isGrounded) {
+          const p = this._getCurrentGaitParams(loco);
+          this._syncFeetOnLanding(loco, level, p.stanceHalfWidth, 0.35);
+        }
       }
       this._lastMode = loco.locoMode;
     }
 
     // Contact beat dust & jolt springs
+    if (loco.ragdollEvent) {
+      const re = loco.ragdollEvent;
+      this.ragdoll.triggerImpact(re);
+      this._emitDust(re.x, re.y, re.z, re.kind === 'ground' ? 8 : 6, 0.7 + re.strength * 0.75, re.nx * 0.55, re.nz * 0.55);
+    }
     if (loco.justVaulted && loco.parkour) {
       this._emitDust(loco.parkour.wallX, loco.parkour.topY, loco.parkour.wallZ, 4, 0.72, -loco.parkour.nx * 0.5, -loco.parkour.nz * 0.5);
     }
@@ -1113,6 +1128,30 @@ export class GaitAnimator {
       this._emitDust(pi.x, pi.y, pi.z, pi.kind === 'catch' ? 6 : 4, 0.55 + pi.strength * 0.75, pi.nx * 0.4, pi.nz * 0.4);
     }
     this.parkourJoltSpring.step(0, 0.14, dt);
+
+    if (loco.locoMode === 'ragdoll' && loco.ragdoll) {
+      const r = loco.ragdoll;
+      const root = this.rig.root;
+      root.position.set(loco.position.x, loco.position.y, loco.position.z);
+      root.quaternion.copy(loco.quaternion);
+      root.updateMatrixWorld(true);
+
+      this.ragdoll.step(dt, r.phase, r.slideVy, r.grip);
+      this.ragdoll.applyToRig(
+        this.rig,
+        r.kind === 'edge' ? this._solveArmWorldIK.bind(this) : null,
+        r.kind === 'edge' ? { ledgeX: r.ledgeX, ledgeZ: r.ledgeZ, nx: r.wallNx, nz: r.wallNz, topY: r.topY, grip: r.grip } : null
+      );
+
+      if (this.rig.contactShadow) {
+        const dist = loco.distanceToGround;
+        this.rig.contactShadow.position.y = -dist + 0.008;
+        this.rig.contactShadow.scale.setScalar(clamp(1.0 - dist * 0.20, 0.45, 1.05));
+        this.rig.contactShadow.material.opacity = clamp(0.95 - dist * 0.30, 0.15, 0.95);
+      }
+      this._applyPoseFade(dt);
+      return;
+    }
 
     if (loco.locoMode === 'vault' && loco.parkour) {
       this._animateVault(loco, level);

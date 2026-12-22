@@ -84,6 +84,12 @@ function bootstrap() {
       } else if (loco.landingEdgeHit) {
         followCam.addImpactImpulse(loco.landingEdgeHit.strength * 0.72, 'edge');
       }
+      if (loco.ragdollEvent) {
+        followCam.addImpactImpulse(
+          Math.min(1.0, loco.ragdollEvent.strength * 0.92),
+          loco.ragdollEvent.kind === 'edge' ? 'catch' : 'edge'
+        );
+      }
       if (loco.heavyStumbleEvent) {
         followCam.addImpactImpulse(Math.min(1.0, loco.heavyStumbleEvent.strength * 0.95), 'edge');
       }
