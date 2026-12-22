@@ -147,11 +147,13 @@ export class InputManager {
 
     this._onPointerMove = (e) => {
       if (!this.isDragging || e.pointerId !== this._activePointerId) return;
-      const dx = e.clientX - this._lastPointerX;
-      const dy = e.clientY - this._lastPointerY;
+      const rawDx = e.clientX - this._lastPointerX;
+      const rawDy = e.clientY - this._lastPointerY;
       this._lastPointerX = e.clientX;
       this._lastPointerY = e.clientY;
 
+      const dx = Math.max(-200, Math.min(200, rawDx));
+      const dy = Math.max(-200, Math.min(200, rawDy));
       this.orbitDeltaX += dx;
       this.orbitDeltaY += dy;
     };

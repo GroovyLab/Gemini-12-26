@@ -13,12 +13,15 @@ import { GAIT_CONFIG, LOCOMOTION_CONFIG, RIG_CONFIG, TRAVERSAL_CONFIG } from './
 import { isAnyParkourMode, isLedgeTraversalMode } from './LocomotionState.js';
 import { solveTwoBoneIK } from './ik.js';
 import { ActiveRagdoll } from './ActiveRagdoll.js';
+import { SkeletonDeadBlender } from './DeadBlender.js';
 
 const TWO_PI = Math.PI * 2;
 
 const _hipWorld = new THREE.Vector3();
 const _targetWorld = new THREE.Vector3();
 const _poleWorld = new THREE.Vector3();
+const _poleL = new THREE.Vector3();
+const _poleR = new THREE.Vector3();
 const _kneeWorld = new THREE.Vector3();
 const _clampedAnkleWorld = new THREE.Vector3();
 const _upperQuat = new THREE.Quaternion();
@@ -115,15 +118,9 @@ export class GaitAnimator {
     this.jumpLeadSide = 1;
     this.playbackTimeScale = 1.0;
 
-    // Quaternion-only inertial cross-fade buffer (never lerps limb translations!)
+    // Allocation-free Skeleton Dead Blending (Holden 2023 / UE 5.3+ per-DOF decay half-life)
     this._lastMode = 'idle';
-    this._fadeTime = 1.0;
-    this._fadeDuration = 0.22;
-    this._snapQuats = {};
-    this._snapHipsPos = new THREE.Vector3(0, RIG_CONFIG.neutralHipHeight, 0);
-    for (const [name, bone] of Object.entries(this.rig.bones)) {
-      this._snapQuats[name] = bone.quaternion.clone();
-    }
+    this.deadBlender = new SkeletonDeadBlender(this.rig.bones);
 
     this.airBlendSpring = new SpringScalar(0);
     this.landDipSpring = new SpringScalar(0);
@@ -207,7 +204,7 @@ export class GaitAnimator {
     this.lastSteppedSide = -1;
     this.stepCooldown = 0;
     this._lastMode = 'idle';
-    this._fadeTime = 1.0;
+    this.deadBlender.reset();
 
     this.airBlendSpring.reset(0);
     this.landDipSpring.reset(0);
@@ -929,9 +926,9 @@ export class GaitAnimator {
 
     // Leg choreography: wall-contact foot IK during rise -> Foot IK glued to topY on final 30% (P1-2!)
     const onRoof = smoothstep(0.65, 0.74, t);
-    const frogLeft = _poleWorld.set(-p.nx * 0.35 + leftX * 0.90, 0.22, -p.nz * 0.35 + leftZ * 0.90).normalize();
-    const poleL = new THREE.Vector3().copy(frogLeft);
-    const poleR = new THREE.Vector3(-p.nx * 0.35 - leftX * 0.90, 0.22, -p.nz * 0.35 - leftZ * 0.90).normalize();
+    const frogLeft = _poleL.set(-p.nx * 0.35 + leftX * 0.90, 0.22, -p.nz * 0.35 + leftZ * 0.90).normalize();
+    const poleL = frogLeft;
+    const poleR = _poleR.set(-p.nx * 0.35 - leftX * 0.90, 0.22, -p.nz * 0.35 - leftZ * 0.90).normalize();
 
     if (onRoof > 0.2) {
       // P1-2: Re-engage exact topY Foot IK during final 30% so zero levitation gap!
@@ -1038,13 +1035,92 @@ export class GaitAnimator {
       this.rig.bones[`hand${suffix}`].rotation.set(-0.25, 0, 0);
     }
 
-    const poleL = new THREE.Vector3(-p.nx * 0.30 + leftX * 0.92, 0.24, -p.nz * 0.30 + leftZ * 0.92).normalize();
-    const poleR = new THREE.Vector3(-p.nx * 0.30 - leftX * 0.92, 0.24, -p.nz * 0.30 - leftZ * 0.92).normalize();
+    const poleL = _poleL.set(-p.nx * 0.30 + leftX * 0.92, 0.24, -p.nz * 0.30 + leftZ * 0.92).normalize();
+    const poleR = _poleR.set(-p.nx * 0.30 - leftX * 0.92, 0.24, -p.nz * 0.30 - leftZ * 0.92).normalize();
     this._solveWallFootIK('L', level, p.wallX, p.wallZ, p.nx, p.nz, 1, Math.max(0.16, loco.position.y + 0.30 + footL.pos * 0.24), poleL, yaw);
     this._solveWallFootIK('R', level, p.wallX, p.wallZ, p.nx, p.nz, -1, Math.max(0.16, loco.position.y + 0.30 + footR.pos * 0.24), poleR, yaw);
 
     if (this.rig.contactShadow) {
       this.rig.contactShadow.material.opacity = 0.0;
+    }
+  }
+
+  /** Horizontal Wall Run (PDF Priority 3): lean away from wall normal, ray-snapped angled stride soles, dynamic arm pump */
+  _animateWallRun(loco, level) {
+    const wr = loco.wallRun;
+    const yaw = loco.yawSpring.value;
+    const root = this.rig.root;
+    const ph = loco.wallRunPhase;
+
+    root.position.set(loco.position.x, loco.position.y, loco.position.z);
+    root.quaternion.copy(loco.quaternion);
+    root.updateMatrixWorld(true);
+
+    const bob = Math.sin(ph * TWO_PI * 2) * 0.032;
+    const leanAway = wr.wallSide * -0.32; // positive Z tilts head away from left wall
+    const swing = Math.sin(ph * TWO_PI);
+
+    this.rig.bones.hips.position.set(wr.wallSide * -0.05, 0.88 + bob, 0);
+    this.rig.bones.hips.rotation.order = 'YXZ';
+    this.rig.bones.hips.rotation.set(0.18, swing * 0.14, leanAway * 0.65);
+    this.rig.bones.spine.rotation.order = 'YXZ';
+    this.rig.bones.spine.rotation.set(0.16, -swing * 0.16, leanAway * 0.35);
+    this.rig.bones.chest.rotation.order = 'YXZ';
+    this.rig.bones.chest.rotation.set(0.14, -swing * 0.18, leanAway * 0.20);
+    root.updateMatrixWorld(true);
+
+    // Look ahead along wall tangent
+    _lookWorld.set(
+      loco.position.x + wr.tx * 2.4 + wr.nx * 0.25,
+      loco.position.y + 1.62,
+      loco.position.z + wr.tz * 2.4 + wr.nz * 0.25
+    );
+    this._applyNeckHeadLookAt(_lookWorld);
+
+    // Arms: vigorous sprint drive with outer arm flared slightly wider for wall-run balance
+    const outerIsRight = wr.wallSide === -1;
+    const armL = this.rig.bones.upperArmL;
+    const armR = this.rig.bones.upperArmR;
+    armL.rotation.order = 'ZYX';
+    armR.rotation.order = 'ZYX';
+    armL.rotation.set(swing * 0.85 - 0.15, -0.08, outerIsRight ? 0.14 : 0.42);
+    armR.rotation.set(-swing * 0.85 - 0.15, 0.08, outerIsRight ? -0.42 : -0.14);
+    this.rig.bones.forearmL.rotation.set(-1.45 - swing * 0.22, 0, -0.05);
+    this.rig.bones.forearmR.rotation.set(-1.45 + swing * 0.22, 0, 0.05);
+    this.rig.bones.handL.rotation.set(-0.08, 0, 0);
+    this.rig.bones.handR.rotation.set(-0.08, 0, 0);
+
+    // Legs: angled wall-stride soles ray-snapped straight onto vertical wall face
+    const wL = climbStepWave(ph);
+    const wR = climbStepWave(ph + 0.5);
+    const poleL = _poleL.set(wr.nx * 0.65 + wr.tx * 0.55, 0.25, wr.nz * 0.65 + wr.tz * 0.55).normalize();
+    const poleR = _poleR.set(wr.nx * 0.65 + wr.tx * 0.55, 0.25, wr.nz * 0.65 + wr.tz * 0.55).normalize();
+
+    const footConfigs = [
+      ['L', 1, wL, poleL],
+      ['R', -1, wR, poleR],
+    ];
+    for (let i = 0; i < 2; i++) {
+      const [suffix, side, w, pole] = footConfigs[i];
+      const stride = w.pos * 0.38;
+      const fy = loco.position.y + 0.18 + w.lift * 0.18 + (side === (outerIsRight ? -1 : 1) ? -0.05 : 0.05);
+      const rx = loco.position.x + wr.tx * stride;
+      const rz = loco.position.z + wr.tz * stride;
+      const hit = level ? level.raycastHorizontalWall(rx, fy, rz, -wr.nx, -wr.nz, 0.78) : null;
+      const offOut = 0.085 + w.lift * 0.15 + (side === (outerIsRight ? -1 : 1) ? 0.06 : 0.0);
+      if (hit) {
+        _targetWorld.set(hit.x + hit.nx * offOut, fy, hit.z + hit.nz * offOut);
+      } else {
+        _targetWorld.set(rx - wr.nx * (0.28 - offOut), fy, rz - wr.nz * (0.28 - offOut));
+      }
+      this._solveLegWorldIKCustomPole(suffix, _targetWorld, pole, 0.22 - w.pos * 0.26, yaw, leanAway * 0.9, -0.18);
+    }
+
+    if (this.rig.contactShadow) {
+      const dist = loco.distanceToGround;
+      this.rig.contactShadow.position.y = -dist + 0.008;
+      this.rig.contactShadow.scale.setScalar(clamp(1.0 - dist * 0.22, 0.35, 0.95));
+      this.rig.contactShadow.material.opacity = clamp(0.75 - dist * 0.28, 0.10, 0.75);
     }
   }
 
@@ -1065,38 +1141,28 @@ export class GaitAnimator {
     }
   }
 
-  _capturePoseSnapshot() {
-    for (const [name, bone] of Object.entries(this.rig.bones)) {
-      this._snapQuats[name].copy(bone.quaternion);
-    }
-    this._snapHipsPos.copy(this.rig.bones.hips.position);
-    this._fadeTime = 0;
-  }
-
   /**
-   * Inertial quaternion-only cross-fade! NEVER interpolates thigh/shin/foot positions (P0-1).
+   * Dead Blending post-pass (Holden 2023 / UE 5.3+):
+   * Continuously tracks displayed pose angular/linear velocity and extrapolates smoothly
+   * across rapid re-interruptions with hemisphere-tracked quaternion slerp (P0-1 safe!).
    */
   _applyPoseFade(dt) {
-    if (this._fadeTime >= this._fadeDuration) return;
-    this._fadeTime += dt;
-    const alpha = smootherstep(clamp(this._fadeTime / this._fadeDuration, 0, 1));
-    for (const [name, bone] of Object.entries(this.rig.bones)) {
-      bone.quaternion.slerpQuaternions(this._snapQuats[name], bone.quaternion, alpha);
-    }
-    this.rig.bones.hips.position.lerpVectors(this._snapHipsPos, this.rig.bones.hips.position, alpha);
+    this.deadBlender.update(dt);
   }
 
   update(dt, loco, level) {
     this.idleTime += dt;
 
-    // Trigger quaternion cross-fade on mode switches involving parkour or ragdoll!
+    // Trigger Dead Blending on mode switches involving parkour, wallRun, or ragdoll
     if (this._lastMode !== loco.locoMode) {
       if (isAnyParkourMode(this._lastMode) || isAnyParkourMode(loco.locoMode)) {
         const cfg = TRAVERSAL_CONFIG[loco.locoMode] || TRAVERSAL_CONFIG[this._lastMode];
-        this._fadeDuration = this._lastMode === 'ragdoll' || loco.locoMode === 'ragdoll'
+        const blendDur = this._lastMode === 'ragdoll' || loco.locoMode === 'ragdoll'
           ? 0.28
-          : (cfg && cfg.blendSec ? cfg.blendSec : 0.22);
-        this._capturePoseSnapshot();
+          : loco.locoMode === 'wallRun' || this._lastMode === 'wallRun'
+            ? 0.16
+            : (cfg && cfg.blendSec ? cfg.blendSec : 0.22);
+        this.deadBlender.triggerTransition(blendDur);
         // When exiting ground push-up back into standing/running, sync feet cleanly under hips
         if (this._lastMode === 'ragdoll' && loco.isGrounded) {
           const p = this._getCurrentGaitParams(loco);
@@ -1128,6 +1194,12 @@ export class GaitAnimator {
       this._emitDust(pi.x, pi.y, pi.z, pi.kind === 'catch' ? 6 : 4, 0.55 + pi.strength * 0.75, pi.nx * 0.4, pi.nz * 0.4);
     }
     this.parkourJoltSpring.step(0, 0.14, dt);
+
+    if (loco.locoMode === 'wallRun' && loco.wallRun) {
+      this._animateWallRun(loco, level);
+      this._applyPoseFade(dt);
+      return;
+    }
 
     if (loco.locoMode === 'ragdoll' && loco.ragdoll) {
       const r = loco.ragdoll;

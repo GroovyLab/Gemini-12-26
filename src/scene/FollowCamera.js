@@ -31,8 +31,9 @@ export class FollowCamera {
     this.climbHeightSpring = new SpringScalar(0);
     this.climbOrbitSpring = new SpringScalar(0);
     this.yawLagOffsetSpring = new SpringScalar(0);
+    this.wallRollSpring = new SpringScalar(0);
 
-    // Smoothed asymmetric collision arm distance (fast pull-in, smooth pull-out)
+    // Instant inward wall snap on collision, smooth exponential ease-out when clear
     this.currentArmDist = this.targetDistance;
 
     this.minPitch = -0.02;
@@ -89,6 +90,7 @@ export class FollowCamera {
     this.climbHeightSpring.reset(0);
     this.climbOrbitSpring.reset(0);
     this.yawLagOffsetSpring.reset(0);
+    this.wallRollSpring.reset(0);
   }
 
   getForwardXZ() {
@@ -148,6 +150,12 @@ export class FollowCamera {
       ? clamp(-yawRate * 0.095, -0.31, 0.31)
       : 0;
     this.yawLagOffsetSpring.step(rawLag, 1 / c.turnYawLagSpeed, safeDt);
+
+    // Wall-run camera roll tilt (~7 deg away from wall normal)
+    const wallRollTarget = loco && loco.locoMode === 'wallRun' && loco.wallRun
+      ? loco.wallRun.wallSide * -0.122
+      : 0;
+    this.wallRollSpring.step(wallRollTarget, 0.16, safeDt);
 
     // Climb Look-Ahead Orbit: +0.45m vertical offset + ±18° off-shoulder view over roof!
     const isClimbing = loco && (
@@ -212,7 +220,7 @@ export class FollowCamera {
     const dirY = Math.sin(pitch);
     const dirZ = Math.cos(yaw) * cosPitch;
 
-    // P0-4: Spring-Arm SphereCast Anti-Occlusion with asymmetric damping (pull-in 28, pull-out 7)
+    // Anti-occlusion SphereCast: 1-frame instant inward wall snap, smooth exponential ease-out (lambda = 3.2)
     let hitDist = desiredDist;
     if (level && level.sphereCastCamera) {
       const originY = Math.max(0.45, py + 0.25);
@@ -225,8 +233,11 @@ export class FollowCamera {
       }
     }
 
-    const rate = hitDist < this.currentArmDist ? c.collisionPullInSpeed : c.collisionPullOutSpeed;
-    this.currentArmDist = expDamp(this.currentArmDist, hitDist, rate, dt);
+    if (hitDist < this.currentArmDist) {
+      this.currentArmDist = hitDist;
+    } else {
+      this.currentArmDist = expDamp(this.currentArmDist, hitDist, 3.2, dt);
+    }
 
     const camX = px + dirX * this.currentArmDist;
     const camY = Math.max(0.24, py + dirY * this.currentArmDist);
@@ -234,5 +245,8 @@ export class FollowCamera {
 
     this.camera.position.set(camX, camY, camZ);
     this.camera.lookAt(px, py - 0.05 + pitchKick * 0.25, pz);
+    if (Math.abs(this.wallRollSpring.value) > 0.0005) {
+      this.camera.rotateZ(this.wallRollSpring.value);
+    }
   }
 }

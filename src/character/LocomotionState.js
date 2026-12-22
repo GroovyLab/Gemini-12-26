@@ -3,17 +3,74 @@ import {
   SpringAngle,
   SpringScalar,
   clamp,
+  computeSkewWarpedRootDelta,
   deltaAngle,
   expDamp,
   lerp,
   smootherstep,
   smoothstep,
+  stepSmoothMovement,
 } from '../core/springs.js';
 import { LOCOMOTION_CONFIG, TRAVERSAL_CONFIG } from './rigConfig.js';
 
 const _yAxis = new THREE.Vector3(0, 1, 0);
 const _targetQuat = new THREE.Quaternion();
 const _eulerCheck = new THREE.Euler(0, 0, 0, 'YXZ');
+const _warpDelta = { x: 0, y: 0, z: 0 };
+
+// Holden 2026 Smooth Movement Model tuning (SI meters, Y-up, PDF pp. 4–8)
+const SMOOTH_MOVE_GROUND = {
+  acceleration: 18.0,
+  deceleration: 26.0,
+  directionalAcceleration: 0.22,
+  turnStrength: 2.6,
+  accelHalflife: 0.10,
+  decelHalflife: 0.055,
+  accelCompensation: 1.0,
+  decelCompensation: 0.0,
+  rotationHalflife: 0.075, // per cascaded stage (~0.15s S-curve settle)
+};
+
+const SMOOTH_MOVE_PIVOT = {
+  ...SMOOTH_MOVE_GROUND,
+  deceleration: 32.0,
+  decelHalflife: 0.05,
+  turnStrength: 1.4,
+  rotationHalflife: 0.07,
+};
+
+const SMOOTH_MOVE_AIR = {
+  acceleration: 6.5,
+  deceleration: 2.5,
+  directionalAcceleration: 0.35,
+  turnStrength: 0.9,
+  accelHalflife: 0.16,
+  decelHalflife: 0.22,
+  accelCompensation: 0.5,
+  decelCompensation: 0.0,
+  rotationHalflife: 0.14,
+};
+
+function _sampleLedgeCurveWin2(u, out) {
+  // Monotonic vertical lift curve: surge -> lip decel (settle beat runs before u = 0)
+  const k = clamp(u, 0, 1);
+  const eased = k < 0.6
+    ? smootherstep(k / 0.6) * 0.78
+    : lerp(0.78, 1.0, Math.sin(((k - 0.6) / 0.4) * Math.PI * 0.5));
+  out.x = 0;
+  out.y = eased;
+  out.z = 0;
+  return out;
+}
+
+function _sampleLedgeCurveWin3(u, out) {
+  // Normalized horizontal top-out arc pinned on roof plane
+  const k = smootherstep(u);
+  out.x = k;
+  out.y = 0;
+  out.z = k;
+  return out;
+}
 
 export function isLedgeTraversalMode(mode) {
   return (
@@ -25,7 +82,7 @@ export function isLedgeTraversalMode(mode) {
 }
 
 export function isAnyParkourMode(mode) {
-  return mode === 'vault' || mode === 'climb' || mode === 'ragdoll' || isLedgeTraversalMode(mode);
+  return mode === 'vault' || mode === 'climb' || mode === 'ragdoll' || mode === 'wallRun' || isLedgeTraversalMode(mode);
 }
 
 /**
@@ -41,11 +98,24 @@ export function isAnyParkourMode(mode) {
 export class LocomotionState {
   constructor() {
     this.position = { x: 0, y: 0, z: 0 };
+    this.prevPosition = { x: 0, y: 0, z: 0 };
     this.velocity = { x: 0, y: 0, z: 0 };
     this.acceleration = { x: 0, z: 0 };
     this.inputDir = { x: 0, z: 1 };
     this.desiredVel = { x: 0, z: 0 };
     this.inputMag = 0;
+
+    // 2026 Smooth Movement Model planar state (actual + intermediate + double-spring yaw)
+    this.planarState = {
+      vx: 0, vz: 0, ax: 0, az: 0,
+      vxImm: 0, vzImm: 0,
+      yaw: 0, angVel: 0,
+      yawImm: 0, angVelImm: 0,
+    };
+    this.prevYaw = 0;
+    this.wallRun = null;
+    this.wallRunPhase = 0;
+    this._wallRunCooldown = 0;
 
     this.isGrounded = true;
     this.groundHeight = 0;
@@ -235,7 +305,40 @@ export class LocomotionState {
     this._prevVelX = 0;
     this._prevVelZ = 0;
     this._prevYaw = 0;
+    this.prevPosition.x = 0;
+    this.prevPosition.y = 0;
+    this.prevPosition.z = 0;
+    this.prevYaw = 0;
+    this.wallRun = null;
+    this.wallRunPhase = 0;
+    this._wallRunCooldown = 0;
+    this.planarState.vx = 0;
+    this.planarState.vz = 0;
+    this.planarState.ax = 0;
+    this.planarState.az = 0;
+    this.planarState.vxImm = 0;
+    this.planarState.vzImm = 0;
+    this.planarState.yaw = 0;
+    this.planarState.angVel = 0;
+    this.planarState.yawImm = 0;
+    this.planarState.angVelImm = 0;
     this._updateWeights();
+  }
+
+  _syncPlanarVel() {
+    this.planarState.vx = this.velocity.x;
+    this.planarState.vz = this.velocity.z;
+    this.planarState.vxImm = this.velocity.x;
+    this.planarState.vzImm = this.velocity.z;
+    this.planarState.ax = 0;
+    this.planarState.az = 0;
+  }
+
+  _syncPlanarYaw(y) {
+    this.planarState.yaw = y;
+    this.planarState.yawImm = y;
+    this.planarState.angVel = 0;
+    this.planarState.angVelImm = 0;
   }
 
   _resolveTargetSpeed(isSprintHeld, isWalkHeld) {
@@ -253,6 +356,7 @@ export class LocomotionState {
     this.quaternion.slerp(_targetQuat, slerpAlpha);
     _eulerCheck.setFromQuaternion(this.quaternion, 'YXZ');
     this.yawSpring.value = _eulerCheck.y;
+    this._syncPlanarYaw(_eulerCheck.y);
   }
 
   _beginVault(target) {
@@ -380,6 +484,7 @@ export class LocomotionState {
     this._parkourCooldown = 0.18;
     this.parkour = null;
     this.leanPitchSpring.value = Math.max(this.leanPitchSpring.value, 0.38);
+    this._syncPlanarVel();
   }
 
   _stepVault(dt, mag) {
@@ -511,6 +616,10 @@ export class LocomotionState {
       };
     }
 
+    const prevRawT = p.startFromClimb
+      ? lerp(0.32, 1.0, clamp((this.modeTimer - dt) / Math.max(0.01, this.modeDuration * 0.68), 0, 1))
+      : clamp((this.modeTimer - dt) / Math.max(0.01, this.modeDuration), 0, 1);
+
     if (rawT < win1End) {
       // Window 1: Grab Align strictly outside wall plane!
       const k = smootherstep(rawT / win1End);
@@ -518,25 +627,52 @@ export class LocomotionState {
       this.position.z = lerp(p.startZ, p.hangZ, k);
       this.position.y = lerp(p.startY, hangY, k);
     } else if (rawT < win2End) {
-      // Window 2: Pure Vertical Rise strictly outside wall plane (ZERO corner clipping!)
+      // Window 2: Pure Vertical Rise driven by Proportional Skew Warping (ZERO corner clipping!)
       this.position.x = p.hangX;
       this.position.z = p.hangZ;
-      const w2 = (rawT - win1End) / (win2End - win1End);
-      if (w2 < settleFrac) {
-        // Gravity hang-settle dip (slow cushion into elbows/fingertips)
-        const sk = w2 / settleFrac;
+      const uPrev = clamp((prevRawT - win1End) / (win2End - win1End), 0, 0.999);
+      const uCurr = clamp((rawT - win1End) / (win2End - win1End), 0, 1);
+      if (uCurr < settleFrac) {
+        const sk = uCurr / settleFrac;
         this.position.y = hangY - Math.sin(sk * Math.PI) * p.maxSettleDrop;
       } else {
-        // Surge on wall-foot push -> smooth decelerate right above top lip clearance
-        const rk = (w2 - settleFrac) / Math.max(0.01, 1 - settleFrac);
-        const eased = rk < 0.6 ? smootherstep(rk / 0.6) * 0.78 : lerp(0.78, 1.0, Math.sin(((rk - 0.6) / 0.4) * Math.PI * 0.5));
-        this.position.y = lerp(hangY, p.topY, eased);
+        const denom = Math.max(1e-4, 1.0 - settleFrac);
+        const uPrevNorm = clamp((Math.max(settleFrac, uPrev) - settleFrac) / denom, 0, 0.999);
+        const uCurrNorm = clamp((uCurr - settleFrac) / denom, 0, 1);
+        computeSkewWarpedRootDelta(
+          _sampleLedgeCurveWin2,
+          uPrevNorm,
+          uCurrNorm,
+          1.0,
+          this.position.x,
+          this.position.y,
+          this.position.z,
+          p.hangX,
+          p.topY,
+          p.hangZ,
+          _warpDelta
+        );
+        this.position.y = Math.min(p.topY, this.position.y + _warpDelta.y);
       }
     } else {
-      // Window 3: Horizontal Top-Out Arc pinned strictly to exact surface height topY!
-      const k = smootherstep((rawT - win2End) / (1 - win2End));
-      this.position.x = lerp(p.hangX, p.landX, k);
-      this.position.z = lerp(p.hangZ, p.landZ, k);
+      // Window 3: Horizontal Top-Out Arc driven by Proportional Skew Warping, pinned to topY!
+      const uPrev = clamp((prevRawT - win2End) / (1 - win2End), 0, 0.999);
+      const uCurr = clamp((rawT - win2End) / (1 - win2End), 0, 1);
+      computeSkewWarpedRootDelta(
+        _sampleLedgeCurveWin3,
+        uPrev,
+        uCurr,
+        1.0,
+        this.position.x,
+        p.topY,
+        this.position.z,
+        p.landX,
+        p.topY,
+        p.landZ,
+        _warpDelta
+      );
+      this.position.x += _warpDelta.x;
+      this.position.z += _warpDelta.z;
       this.position.y = p.topY;
     }
 
@@ -547,6 +683,7 @@ export class LocomotionState {
     this.velocity.z = dirZ * activeCarry;
     this.velocity.y = 0;
     this.speed = activeCarry;
+    this._syncPlanarVel();
 
     this._slerpYaw(Math.atan2(dirX, dirZ), 0.08, dt);
     this.leanPitchSpring.step(rawT >= win2End ? 0.30 : 0.0, 0.10, dt);
@@ -570,6 +707,7 @@ export class LocomotionState {
         // Gentle settle without dead-instant soldier snap
         this.velocity.x = dirX * 0.35;
         this.velocity.z = dirZ * 0.35;
+        this._syncPlanarVel();
         this.locoMode = 'idle';
         this.modeTimer = 0;
         this.parkour = null;
@@ -928,6 +1066,130 @@ export class LocomotionState {
     this._updateWeights();
   }
 
+  _beginWallRun(wallNx, wallNz, wallX, wallZ, box) {
+    const c = LOCOMOTION_CONFIG;
+    // Project horizontal velocity cleanly onto wall tangent
+    const dot = this.velocity.x * wallNx + this.velocity.z * wallNz;
+    let tx = this.velocity.x - wallNx * dot;
+    let tz = this.velocity.z - wallNz * dot;
+    const tLen = Math.hypot(tx, tz) || 1;
+    tx /= tLen;
+    tz /= tLen;
+    const runSpd = Math.max(5.2, Math.min(7.2, Math.hypot(this.velocity.x, this.velocity.z) * 1.05));
+
+    // Side of the wall relative to travel direction (+1 = wall on left, -1 = wall on right)
+    const crossY = tx * wallNz - tz * wallNx;
+    const wallSide = crossY >= 0 ? -1 : 1;
+
+    this.wallRun = {
+      nx: wallNx,
+      nz: wallNz,
+      tx,
+      tz,
+      wallX,
+      wallZ,
+      box,
+      wallSide,
+      speed: runSpd,
+      timer: 0,
+      maxDuration: 1.25,
+    };
+    this.position.x = wallX + wallNx * (c.collisionRadius + 0.06);
+    this.position.z = wallZ + wallNz * (c.collisionRadius + 0.06);
+    this.velocity.x = tx * runSpd;
+    this.velocity.z = tz * runSpd;
+    this.velocity.y = Math.max(1.85, this.velocity.y * 0.55 + 1.4);
+    this.locoMode = 'wallRun';
+    this.modeTimer = 0;
+    this.isGrounded = false;
+    this.wallRunPhase = 0;
+    this._syncPlanarVel();
+    this.parkourImpact = {
+      kind: 'footPlant',
+      strength: 0.42,
+      x: wallX + wallNx * 0.05,
+      y: this.position.y + 0.5,
+      z: wallZ + wallNz * 0.05,
+      nx: wallNx,
+      nz: wallNz,
+    };
+  }
+
+  _stepWallRun(dt, rawMove, jumpPressed, level) {
+    const c = LOCOMOTION_CONFIG;
+    const wr = this.wallRun;
+    if (!wr) {
+      this.locoMode = 'air';
+      return;
+    }
+
+    wr.timer += dt;
+    this.modeTimer += dt;
+
+    // Chained Wall Jump: kick away along wall normal + forward + upward!
+    if (jumpPressed) {
+      this.velocity.x = wr.tx * (wr.speed * 0.88) + wr.nx * 4.4;
+      this.velocity.z = wr.tz * (wr.speed * 0.88) + wr.nz * 4.4;
+      this.velocity.y = 6.2;
+      this.wallRun = null;
+      this.locoMode = 'air';
+      this.modeTimer = 0;
+      this._wallRunCooldown = 0.24;
+      this.justJumped = true;
+      this._syncPlanarVel();
+      this._updateWeights();
+      return;
+    }
+
+    // Reduced wall-run gravity (PDF Priority 3)
+    const grav = wr.timer < 0.45 ? 2.6 : 11.5;
+    this.velocity.y = Math.max(-5.0, this.velocity.y - grav * dt);
+    this.velocity.x = wr.tx * wr.speed;
+    this.velocity.z = wr.tz * wr.speed;
+
+    this.position.x += this.velocity.x * dt;
+    this.position.z += this.velocity.z * dt;
+    this.position.y += this.velocity.y * dt;
+
+    // Stay pinned laterally to the wall plane while within box span
+    const b = wr.box;
+    const stillAlongWall = b
+      ? (wr.nz !== 0
+          ? this.position.x >= b.minX - 0.1 && this.position.x <= b.maxX + 0.1
+          : this.position.z >= b.minZ - 0.1 && this.position.z <= b.maxZ + 0.1)
+      : false;
+
+    const floorY = level ? level.getGroundHeightAt(this.position.x, this.position.z, this.position.y, 0.35, 0.05) : 0;
+    this.groundHeight = floorY;
+    this.distanceToGround = Math.max(0, this.position.y - floorY);
+    this.speed = wr.speed;
+    this.wallRunPhase = (this.wallRunPhase + dt * 3.1) % 1;
+
+    this._slerpYaw(Math.atan2(wr.tx, wr.tz), 0.08, dt);
+    this.leanPitchSpring.step(0.24, 0.08, dt);
+    // Lean torso visibly away from wall normal (~18°)
+    this.leanRollSpring.step(wr.wallSide * -0.32, 0.09, dt);
+
+    if (
+      !stillAlongWall ||
+      wr.timer >= wr.maxDuration ||
+      rawMove.magnitude < 0.1 ||
+      this.position.y <= floorY + 0.12
+    ) {
+      this.wallRun = null;
+      this.locoMode = this.position.y <= floorY + 0.12 ? 'cruise' : 'air';
+      this.isGrounded = this.position.y <= floorY + 0.12;
+      if (this.isGrounded) {
+        this.position.y = floorY;
+        this.velocity.y = 0;
+      }
+      this.modeTimer = 0;
+      this._wallRunCooldown = 0.30;
+      this._syncPlanarVel();
+    }
+    this._updateWeights();
+  }
+
   _getAutoInput(dt) {
     this.autoTime += dt;
     const t = this.autoTime;
@@ -948,6 +1210,11 @@ export class LocomotionState {
 
   step(dt, rawMove, camForward, camRight, isSprintHeld, isWalkHeld, jumpPressed, isJumpHeld, level) {
     const c = LOCOMOTION_CONFIG;
+    this.prevPosition.x = this.position.x;
+    this.prevPosition.y = this.position.y;
+    this.prevPosition.z = this.position.z;
+    this.prevYaw = this.yawSpring.value;
+
     this.justJumped = false;
     this.justLanded = false;
     this.landImpactSpeed = 0;
@@ -972,6 +1239,7 @@ export class LocomotionState {
     this._bumpCooldown = Math.max(0, this._bumpCooldown - dt);
     this._startupBoostTimer = Math.max(0, this._startupBoostTimer - dt);
     this._parkourCooldown = Math.max(0, this._parkourCooldown - dt);
+    this._wallRunCooldown = Math.max(0, this._wallRunCooldown - dt);
     this.landingRecoveryTimer = Math.max(0, this.landingRecoveryTimer - dt);
     this.driveSprintTimer = Math.max(0, this.driveSprintTimer - dt);
     this.stumbleTimer = Math.max(0, this.stumbleTimer - dt);
@@ -979,6 +1247,10 @@ export class LocomotionState {
     const magRaw = rawMove.magnitude;
 
     // Handle active parkour modes first (with early sprint-cancel support!)
+    if (this.locoMode === 'wallRun') {
+      this._stepWallRun(dt, rawMove, jumpPressed, level);
+      return;
+    }
     if (this.locoMode === 'ragdoll') {
       this._stepRagdoll(dt, rawMove, level);
       return;
@@ -1216,30 +1488,35 @@ export class LocomotionState {
     this.desiredVel.x = this.inputDir.x * sMag * targetSpeed * alignScale;
     this.desiredVel.z = this.inputDir.z * sMag * targetSpeed * alignScale;
 
-    const desiredSpeed = Math.hypot(this.desiredVel.x, this.desiredVel.z);
-    const isAccelerating = desiredSpeed > this.speed;
-    let smoothTime;
-    if (!this.isGrounded) smoothTime = c.airAccelSmoothTime;
-    else if (this.locoMode === 'pivot') smoothTime = c.pivotDecelSmoothTime;
-    else if (this._startupBoostTimer > 0 && isAccelerating) smoothTime = c.startupAccelSmoothTime;
-    else if (isAccelerating) smoothTime = desiredSpeed > 5.8 ? c.sprintAccelSmoothTime : c.accelSmoothTime;
-    else smoothTime = this.speed > 5.6 ? c.sprintDecelSmoothTime : this.speed > 2.5 ? c.runDecelSmoothTime : c.walkDecelSmoothTime;
-
-    const velRate = 2.0 / smoothTime;
-    this.velocity.x = expDamp(this.velocity.x, this.desiredVel.x, velRate, dt);
-    this.velocity.z = expDamp(this.velocity.z, this.desiredVel.z, velRate, dt);
-
-    if (desiredSpeed < 0.01 && Math.hypot(this.velocity.x, this.velocity.z) < 0.018) {
-      this.velocity.x = 0;
-      this.velocity.z = 0;
+    // Compute desired S-curve facing yaw for double-spring angular damper
+    let desYawArg = null;
+    if (this.locoMode === 'pivot') {
+      const pr = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
+      if (pr > 0.35) desYawArg = this.pivotTargetYaw;
+    } else if (sMag > 0.06 || this.speed > 0.25) {
+      const steerX = sMag > 0.12 ? this.inputDir.x : this.velocity.x;
+      const steerZ = sMag > 0.12 ? this.inputDir.z : this.velocity.z;
+      desYawArg = Math.atan2(steerX, steerZ);
     }
 
-    const rawAx = (this.velocity.x - this._prevVelX) / dt;
-    const rawAz = (this.velocity.z - this._prevVelZ) / dt;
-    this._prevVelX = this.velocity.x;
-    this._prevVelZ = this.velocity.z;
-    this.acceleration.x = expDamp(this.acceleration.x, rawAx, 12, dt);
-    this.acceleration.z = expDamp(this.acceleration.z, rawAz, 12, dt);
+    const moveParams = !this.isGrounded
+      ? SMOOTH_MOVE_AIR
+      : this.locoMode === 'pivot'
+        ? SMOOTH_MOVE_PIVOT
+        : SMOOTH_MOVE_GROUND;
+
+    stepSmoothMovement(this.planarState, this.desiredVel.x, this.desiredVel.z, desYawArg, dt, moveParams);
+
+    this.velocity.x = this.planarState.vx;
+    this.velocity.z = this.planarState.vz;
+    this.acceleration.x = this.planarState.ax;
+    this.acceleration.z = this.planarState.az;
+
+    // Sync yaw & quaternion directly from double-spring S-curve rotation
+    if (desYawArg !== null) {
+      this.yawSpring.value = this.planarState.yaw;
+      this.quaternion.setFromAxisAngle(_yAxis, this.planarState.yaw);
+    }
 
     // Jump: standing jump uses 0.08s gather crouch; running/sprint launches immediately!
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0 && this.jumpGatherTimer <= 0) {
@@ -1276,6 +1553,27 @@ export class LocomotionState {
       const col = level.resolveHorizontalCollisions(this.position, c.collisionRadius, activeStepTol);
       if (col.hit) {
         const intoWallSpeed = -(this.velocity.x * col.nx + this.velocity.z * col.nz);
+        const curHSpd = Math.hypot(this.velocity.x, this.velocity.z);
+        const sinEntry = curHSpd > 1e-4 ? Math.abs(intoWallSpeed / curHSpd) : 1;
+
+        // Glancing shallow-angle airborne brush -> Wall Run (PDF Priority 3)!
+        if (!this.isGrounded && this._wallRunCooldown <= 0 && curHSpd >= 3.2 && sinEntry < 0.56 && mag > 0.25) {
+          const wallX = this.position.x - col.nx * c.collisionRadius;
+          const wallZ = this.position.z - col.nz * c.collisionRadius;
+          const wrBox = level.boxes.find(
+            (b) => b.height >= this.position.y + 1.2 &&
+                   wallX >= b.minX - 0.12 && wallX <= b.maxX + 0.12 &&
+                   wallZ >= b.minZ - 0.12 && wallZ <= b.maxZ + 0.12
+          );
+          if (wrBox) {
+            this._beginWallRun(col.nx, col.nz, wallX, wallZ, wrBox);
+            this._inWallContact = true;
+            this._updateWeights();
+            return;
+          }
+        }
+
+        // Head-on airborne collision -> Active Ragdoll wall slam!
         if (!this.isGrounded && !this._inWallContact && intoWallSpeed >= 1.55 && this._parkourCooldown <= 0) {
           const hitTarget = level.findParkourTarget(this.position, -col.nx, -col.nz, 1.35, {
             isAirborne: true,
@@ -1322,9 +1620,11 @@ export class LocomotionState {
           this._bumpCooldown = 0.45;
           this.velocity.x += col.nx * intoWallSpeed * 1.35;
           this.velocity.z += col.nz * intoWallSpeed * 1.35;
+          this._syncPlanarVel();
         } else if (intoWallSpeed > 0) {
           this.velocity.x += col.nx * intoWallSpeed;
           this.velocity.z += col.nz * intoWallSpeed;
+          this._syncPlanarVel();
         }
         this._inWallContact = true;
       } else {
@@ -1390,6 +1690,7 @@ export class LocomotionState {
           const retain = lerp(st.retentionMax, st.retentionMin, sFrac);
           this.velocity.x *= retain;
           this.velocity.z *= retain;
+          this._syncPlanarVel();
           this.stumbleTimer = st.recoveryDuration;
           this.stumbleDuration = st.recoveryDuration;
           this.stumbleStrength = clamp((vertImpact - 3.5) / 6.5, 0.52, 1.0);
@@ -1402,6 +1703,7 @@ export class LocomotionState {
           // Low drop + moving -> brief stride-through dip, 95%+ speed retained
           this.velocity.x *= 0.96;
           this.velocity.z *= 0.96;
+          this._syncPlanarVel();
         }
 
         this.position.y = info.height;
@@ -1440,37 +1742,7 @@ export class LocomotionState {
     this.distanceToGround = Math.max(0, this.position.y - info.height);
     this.speed = Math.hypot(this.velocity.x, this.velocity.z);
 
-    // Smooth framerate-independent root orientation via THREE.Quaternion.slerp
-    let targetYaw = this.yawSpring.value;
-    let turnSmooth = 0.16;
-    let shouldTurn = false;
-    if (this.locoMode === 'pivot') {
-      // Wait briefly while braking before snapping into opposite heading (P2-1)
-      const pr = clamp(this.modeTimer / Math.max(0.01, this.modeDuration), 0, 1);
-      if (pr > 0.38) {
-        targetYaw = this.pivotTargetYaw;
-        turnSmooth = c.turnSmoothTimePivot;
-        shouldTurn = true;
-      }
-    } else if (sMag > 0.06 || this.speed > 0.25) {
-      const steerX = sMag > 0.12 ? this.inputDir.x : this.velocity.x;
-      const steerZ = sMag > 0.12 ? this.inputDir.z : this.velocity.z;
-      targetYaw = Math.atan2(steerX, steerZ);
-      turnSmooth = !this.isGrounded
-        ? 0.30
-        : this.speed < 0.5
-          ? c.turnSmoothTimeIdle
-          : this.speed < 2.6
-            ? c.turnSmoothTimeWalk
-            : this.speed < 5.3
-              ? c.turnSmoothTimeRun
-              : c.turnSmoothTimeSprint;
-      shouldTurn = true;
-    }
-    if (shouldTurn) {
-      this._slerpYaw(targetYaw, turnSmooth, dt);
-    }
-
+    // Yaw & quaternion are driven by stepSmoothMovement's double-spring S-curve rotation above
     const yaw = this.yawSpring.value;
     const rawYawRate = deltaAngle(this._prevYaw, yaw) / dt;
     this._prevYaw = yaw;
@@ -1563,6 +1835,11 @@ export class LocomotionState {
     if (this.locoMode === 'ragdoll') {
       this.activeLabel = 'Ragdoll';
       this.idleWeight = 0; this.walkWeight = 0; this.runWeight = 0; this.sprintWeight = 0;
+      return;
+    }
+    if (this.locoMode === 'wallRun') {
+      this.activeLabel = 'Wall Run';
+      this.idleWeight = 0; this.walkWeight = 0; this.runWeight = 0; this.sprintWeight = 1;
       return;
     }
     if (this.locoMode === 'climb') {

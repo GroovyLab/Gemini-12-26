@@ -54,9 +54,12 @@ function bootstrap() {
     gymScene.followTarget(character.getWorldPosition());
   };
 
+  const interpPos = { x: 0, y: 0, z: 0 };
+
   const loop = new SimulationLoop({
-    fixedDt: 1 / 120,
-    maxFrameDt: 0.05,
+    renderer,
+    fixedDt: 1 / 60,
+    maxFrameDt: 1 / 30,
     onStep: (dt) => {
       const move = input.getMoveInput();
       const camFwd = followCam.getForwardXZ();
@@ -102,21 +105,36 @@ function bootstrap() {
 
       gymScene.dust.update(dt);
     },
-    onRender: (rawDt) => {
+    onRender: (rawDt, alpha) => {
       const deltas = input.consumeCameraDeltas();
-      const pos = character.getWorldPosition();
+      const loco = character.locomotion;
+      const pos = loco.position;
+      const prev = loco.prevPosition;
       const vel = character.getVelocity();
       const yaw = character.getYaw();
 
-      followCam.update(rawDt, pos, vel, yaw, deltas, input.isDragging, gymScene.level, character.locomotion);
-      gymScene.followTarget(pos);
+      // Zero-allocation fixed-timestep render interpolation (eliminates 120/144Hz micro-judder)
+      interpPos.x = prev.x + (pos.x - prev.x) * alpha;
+      interpPos.y = prev.y + (pos.y - prev.y) * alpha;
+      interpPos.z = prev.z + (pos.z - prev.z) * alpha;
+
+      // Shift rendered root by interpolation delta while leaving simulation state untouched
+      const rootPos = character.rig.root.position;
+      const origX = rootPos.x;
+      const origY = rootPos.y;
+      const origZ = rootPos.z;
+      rootPos.set(origX + (interpPos.x - pos.x), origY + (interpPos.y - pos.y), origZ + (interpPos.z - pos.z));
+
+      followCam.update(rawDt, interpPos, vel, yaw, deltas, input.isDragging, gymScene.level, loco);
+      gymScene.followTarget(interpPos);
       debugVisuals.update(character);
 
-      if (character.locomotion.speed > 0.25 || !character.locomotion.isGrounded) {
+      if (loco.speed > 0.25 || !loco.isGrounded) {
         overlay.setActiveMoving(true);
       }
 
       renderer.render(gymScene.scene, camera);
+      rootPos.set(origX, origY, origZ);
     },
   });
 
