@@ -17,7 +17,7 @@ const _basis = new THREE.Matrix4();
 function softClampReach(rawDist, maxLen, softRatio = 0.935) {
   const softStart = maxLen * softRatio;
   if (rawDist <= softStart) return rawDist;
-  const maxReach = maxLen * 0.992;
+  const maxReach = maxLen * 0.995;
   const span = maxReach - softStart;
   const excess = rawDist - softStart;
   return softStart + span * (1 - Math.exp(-excess / (span * 0.85)));
@@ -45,7 +45,7 @@ export function solveTwoBoneIK(
   const minDist = Math.abs(upperLen - lowerLen) + 0.04;
   const maxLen = upperLen + lowerLen;
 
-  const dist = clamp(softClampReach(rawDist, maxLen), minDist, maxLen * 0.994);
+  const dist = clamp(softClampReach(rawDist, maxLen), minDist, maxLen * 0.995);
   if (rawDist > 1e-5) {
     _dir.copy(_toTarget).divideScalar(rawDist);
   } else {
@@ -59,6 +59,9 @@ export function solveTwoBoneIK(
   _poleOrtho.copy(poleForward).addScaledVector(_dir, -poleDot);
   if (_poleOrtho.lengthSq() < 1e-6) {
     _poleOrtho.set(0, 0, 1).addScaledVector(_dir, -_dir.z);
+    if (_poleOrtho.lengthSq() < 1e-6) {
+      _poleOrtho.set(1, 0, 0).addScaledVector(_dir, -_dir.x);
+    }
   }
   _poleOrtho.normalize();
 

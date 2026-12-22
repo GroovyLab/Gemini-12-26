@@ -1,10 +1,13 @@
-import { SpringAngle, SpringScalar, SpringVec3, clamp, lerp, smoothstep, wrapAngle } from '../core/springs.js';
+import { SpringAngle, SpringScalar, SpringVec3, clamp, expDamp, lerp, smoothstep, wrapAngle } from '../core/springs.js';
+import { CAMERA_CONFIG } from '../character/rigConfig.js';
+import { isLedgeTraversalMode } from '../character/LocomotionState.js';
 
 /**
- * Smooth critically-damped third-person orbit camera with:
- * - Velocity look-ahead & smooth elevation tracking
- * - Dynamic speed-scaled FOV (45° idle -> 49° run -> 53° sprint)
- * - Subtle landing & bump impact dip impulse
+ * Momentum-driven third-person parkour camera rig (Section 5B):
+ * - Spring-Arm SphereCast anti-occlusion (r = 0.22m, pull-in 28, pull-out 7 — P0-4)
+ * - Turn Yaw Lag (~10-18° lag behind sudden character heading turns)
+ * - Climb Look-Ahead Orbit (+0.45m vertical offset + ±18° off-shoulder view over roof!)
+ * - Landing Boom Compression spring (maxDip = -0.22m) + dynamic speed FOV
  */
 export class FollowCamera {
   constructor(camera) {
@@ -13,24 +16,30 @@ export class FollowCamera {
 
     this.targetYaw = Math.PI * 0.99;
     this.targetPitch = 0.22;
-    this.targetDistance = 5.2;
+    this.targetDistance = CAMERA_CONFIG.baseDistance;
 
     this.yawSpring = new SpringAngle(this.targetYaw);
     this.pitchSpring = new SpringScalar(this.targetPitch);
     this.distSpring = new SpringScalar(this.targetDistance);
-    this.pivotSpring = new SpringVec3(0, 1.08, 0);
+    this.pivotSpring = new SpringVec3(0, 1.15, 0);
 
-    // Subtle cinematic camera feel springs
+    // Parkour camera feel springs
     this.fovSpring = new SpringScalar(45);
     this.impactDipSpring = new SpringScalar(0);
     this.impactPitchSpring = new SpringScalar(0);
     this.impactSideSpring = new SpringScalar(0);
+    this.climbHeightSpring = new SpringScalar(0);
+    this.climbOrbitSpring = new SpringScalar(0);
+    this.yawLagOffsetSpring = new SpringScalar(0);
+
+    // Smoothed asymmetric collision arm distance (fast pull-in, smooth pull-out)
+    this.currentArmDist = this.targetDistance;
 
     this.minPitch = -0.02;
     this.maxPitch = 1.32;
     this.minDistance = 1.8;
     this.maxDistance = 16.0;
-    this.pivotHeight = 1.08;
+    this.pivotHeight = 1.15;
 
     this.applyImmediate(0, 0, 0);
   }
@@ -38,16 +47,16 @@ export class FollowCamera {
   addImpactImpulse(strength = 0.5, kind = 'land') {
     const s = clamp(strength, 0.08, 1.0);
     if (kind === 'takeoff') {
-      this.impactDipSpring.velocity += s * 0.65;
-      this.impactPitchSpring.velocity -= s * 0.14;
+      this.impactDipSpring.velocity += s * 0.60;
+      this.impactPitchSpring.velocity -= s * 0.12;
       return;
     }
     const dipGain = kind === 'edge' ? 2.4 : kind === 'catch' ? 2.2 : 2.15;
     this.impactDipSpring.velocity -= s * dipGain;
-    this.impactPitchSpring.velocity += s * (kind === 'catch' ? 0.34 : 0.28);
-    if (s > 0.32 || kind === 'edge' || kind === 'catch') {
+    this.impactPitchSpring.velocity += s * (kind === 'catch' ? 0.30 : 0.24);
+    if (s > 0.36 || kind === 'edge' || kind === 'catch') {
       const sign = Math.random() < 0.5 ? -1 : 1;
-      this.impactSideSpring.velocity += sign * s * 0.52;
+      this.impactSideSpring.velocity += sign * s * 0.42;
     }
   }
 
@@ -63,7 +72,7 @@ export class FollowCamera {
       this.targetDistance = 4.2;
     } else {
       this.targetPitch = 0.22;
-      this.targetDistance = 5.2;
+      this.targetDistance = CAMERA_CONFIG.baseDistance;
     }
   }
 
@@ -71,11 +80,15 @@ export class FollowCamera {
     this.preset = 'follow';
     this.targetYaw = wrapAngle(characterYaw + Math.PI * 0.99);
     this.targetPitch = 0.22;
-    this.targetDistance = 5.2;
+    this.targetDistance = CAMERA_CONFIG.baseDistance;
+    this.currentArmDist = this.targetDistance;
     this.fovSpring.reset(45);
     this.impactDipSpring.reset(0);
     this.impactPitchSpring.reset(0);
     this.impactSideSpring.reset(0);
+    this.climbHeightSpring.reset(0);
+    this.climbOrbitSpring.reset(0);
+    this.yawLagOffsetSpring.reset(0);
   }
 
   getForwardXZ() {
@@ -99,14 +112,15 @@ export class FollowCamera {
     this.yawSpring.reset(this.targetYaw);
     this.pitchSpring.reset(this.targetPitch);
     this.distSpring.reset(this.targetDistance);
-    this._writeCameraTransform();
+    this.currentArmDist = this.targetDistance;
+    this._writeCameraTransform(null);
   }
 
-  update(dt, charPos, charVel, charYaw, deltas, isDragging) {
+  update(dt, charPos, charVel, charYaw, deltas, isDragging, level = null, loco = null) {
+    const c = CAMERA_CONFIG;
+
     if (Math.abs(deltas.orbitX) > 0 || Math.abs(deltas.orbitY) > 0) {
-      if (this.preset !== 'follow') {
-        this.preset = 'follow';
-      }
+      if (this.preset !== 'follow') this.preset = 'follow';
       this.targetYaw = wrapAngle(this.targetYaw - deltas.orbitX * 0.0062);
       this.targetPitch = clamp(this.targetPitch + deltas.orbitY * 0.0052, this.minPitch, this.maxPitch);
     }
@@ -125,13 +139,30 @@ export class FollowCamera {
       this.targetYaw = wrapAngle(charYaw);
     }
 
+    const safeDt = Math.min(0.05, Math.max(0.0001, dt));
     const speed = Math.hypot(charVel.x, charVel.z);
+
+    // Turn Yaw Lag (~10-18° behind sudden heading changes)
+    const yawRate = loco ? loco.yawRate : 0;
+    const rawLag = !isDragging && this.preset === 'follow'
+      ? clamp(-yawRate * 0.095, -0.31, 0.31)
+      : 0;
+    this.yawLagOffsetSpring.step(rawLag, 1 / c.turnYawLagSpeed, safeDt);
+
+    // Climb Look-Ahead Orbit: +0.45m vertical offset + ±18° off-shoulder view over roof!
+    const isClimbing = loco && (loco.locoMode === 'climb' || isLedgeTraversalMode(loco.locoMode));
+    const climbTargetH = isClimbing ? c.climbVerticalLookahead : 0;
+    const climbTargetYaw = isClimbing && !isDragging
+      ? (loco.climbOrbitSide || 1) * c.climbOrbitYawRad
+      : 0;
+    const climbH = this.climbHeightSpring.step(climbTargetH, 0.24, safeDt);
+    this.climbOrbitSpring.step(climbTargetYaw, 0.28, safeDt);
+
     const lookAheadFactor = this.preset === 'side' ? 0.12 : 0.08;
     const targetPivotX = charPos.x + charVel.x * lookAheadFactor;
     const targetPivotZ = charPos.z + charVel.z * lookAheadFactor;
-    const targetPivotY = charPos.y + this.pivotHeight;
+    const targetPivotY = charPos.y + this.pivotHeight + climbH;
 
-    const safeDt = Math.min(0.05, Math.max(0.0001, dt));
     this.pivotSpring.x.step(targetPivotX, 0.12, safeDt);
     this.pivotSpring.z.step(targetPivotZ, 0.12, safeDt);
     this.pivotSpring.y.step(targetPivotY, 0.175, safeDt);
@@ -140,27 +171,31 @@ export class FollowCamera {
     this.pitchSpring.step(this.targetPitch, isDragging ? 0.05 : 0.12, safeDt);
     this.distSpring.step(this.targetDistance, 0.13, safeDt);
 
-    // Subtle dynamic FOV widens smoothly at run/sprint speed for genuine momentum feel
-    const targetFov = lerp(45, 53.5, smoothstep(2.0, 8.5, speed));
+    // Dynamic speed FOV (45° idle -> 53° sprint)
+    const targetFov = lerp(45, 53.0, smoothstep(2.0, 7.2, speed));
     const fov = this.fovSpring.step(targetFov, 0.28, safeDt);
     if (Math.abs(this.camera.fov - fov) > 0.02) {
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
     }
 
-    this.impactDipSpring.step(0, 0.145, safeDt);
+    this.impactDipSpring.step(0, 0.15, safeDt);
+    // Clamp landing boom compression strictly to maxDip (-0.22m)
+    this.impactDipSpring.value = Math.max(c.landingBoomDipMax, this.impactDipSpring.value);
     this.impactPitchSpring.step(0, 0.155, safeDt);
     this.impactSideSpring.step(0, 0.13, safeDt);
-    this._writeCameraTransform();
+
+    this._writeCameraTransform(level, safeDt);
   }
 
-  _writeCameraTransform() {
+  _writeCameraTransform(level, dt = 0.016) {
+    const c = CAMERA_CONFIG;
     const dip = this.impactDipSpring.value;
     const pitchKick = this.impactPitchSpring.value;
     const sideKick = this.impactSideSpring.value;
-    const yaw = this.yawSpring.value;
+    const yaw = this.yawSpring.value + this.yawLagOffsetSpring.value + this.climbOrbitSpring.value;
     const pitch = this.pitchSpring.value + pitchKick;
-    const dist = this.distSpring.value;
+    const desiredDist = this.distSpring.value;
 
     const rightX = Math.cos(yaw);
     const rightZ = -Math.sin(yaw);
@@ -169,9 +204,29 @@ export class FollowCamera {
     const pz = this.pivotSpring.z.value + rightZ * sideKick;
 
     const cosPitch = Math.cos(pitch);
-    const camX = px + Math.sin(yaw) * cosPitch * dist;
-    const camY = Math.max(0.22, py + Math.sin(pitch) * dist);
-    const camZ = pz + Math.cos(yaw) * cosPitch * dist;
+    const dirX = Math.sin(yaw) * cosPitch;
+    const dirY = Math.sin(pitch);
+    const dirZ = Math.cos(yaw) * cosPitch;
+
+    // P0-4: Spring-Arm SphereCast Anti-Occlusion with asymmetric damping (pull-in 28, pull-out 7)
+    let hitDist = desiredDist;
+    if (level && level.sphereCastCamera) {
+      const originY = Math.max(0.45, py + 0.25);
+      const targetX = px + dirX * desiredDist;
+      const targetY = Math.max(0.28, py + dirY * desiredDist);
+      const targetZ = pz + dirZ * desiredDist;
+      const hit = level.sphereCastCamera(px, originY, pz, targetX, targetY, targetZ, c.collisionSphereRadius);
+      if (hit) {
+        hitDist = clamp(hit.dist - 0.15, 0.65, desiredDist);
+      }
+    }
+
+    const rate = hitDist < this.currentArmDist ? c.collisionPullInSpeed : c.collisionPullOutSpeed;
+    this.currentArmDist = expDamp(this.currentArmDist, hitDist, rate, dt);
+
+    const camX = px + dirX * this.currentArmDist;
+    const camY = Math.max(0.24, py + dirY * this.currentArmDist);
+    const camZ = pz + dirZ * this.currentArmDist;
 
     this.camera.position.set(camX, camY, camZ);
     this.camera.lookAt(px, py - 0.05 + pitchKick * 0.25, pz);

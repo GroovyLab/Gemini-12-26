@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import {
   SpringScalar,
-  TWO_PI,
   clamp,
   deltaAngle,
   expDamp,
@@ -10,8 +9,11 @@ import {
   smootherstep,
   smoothstep,
 } from '../core/springs.js';
+import { GAIT_CONFIG, LOCOMOTION_CONFIG, RIG_CONFIG, TRAVERSAL_CONFIG } from './rigConfig.js';
+import { isAnyParkourMode, isLedgeTraversalMode } from './LocomotionState.js';
 import { solveTwoBoneIK } from './ik.js';
-import { GAIT_CONFIG, LOCOMOTION_CONFIG, RIG_CONFIG } from './rigConfig.js';
+
+const TWO_PI = Math.PI * 2;
 
 const _hipWorld = new THREE.Vector3();
 const _targetWorld = new THREE.Vector3();
@@ -20,19 +22,22 @@ const _kneeWorld = new THREE.Vector3();
 const _clampedAnkleWorld = new THREE.Vector3();
 const _upperQuat = new THREE.Quaternion();
 const _lowerQuat = new THREE.Quaternion();
-const _rootQuat = new THREE.Quaternion();
-const _invRootQuat = new THREE.Quaternion();
-const _parentWorldQuat = new THREE.Quaternion();
-const _localPos = new THREE.Vector3();
 const _footQuat = new THREE.Quaternion();
-const _eulerTmp = new THREE.Euler();
+const _rootQuat = new THREE.Quaternion();
+const _parentWorldQuat = new THREE.Quaternion();
+const _eulerTmp = new THREE.Euler(0, 0, 0, 'YXZ');
+const _localPos = new THREE.Vector3();
+const _lookWorld = new THREE.Vector3();
+const _headPos = new THREE.Vector3();
+const _toLook = new THREE.Vector3();
+const _chestQuatInv = new THREE.Quaternion();
 
-function createFootState(sideSign, initOffsetX) {
+function createFootState(side, startX) {
   return {
-    side: sideSign,
-    worldX: initOffsetX,
+    side,
+    worldX: startX,
     worldY: RIG_CONFIG.ankleHeight,
-    worldZ: 0,
+    worldZ: side === 1 ? 0.04 : -0.04, // subtle 8cm asymmetric idle stance (P2-1)
     surfaceY: 0,
     surfNx: 0,
     surfNy: 1,
@@ -41,29 +46,24 @@ function createFootState(sideSign, initOffsetX) {
     pitch: 0,
     roll: 0,
     toeBend: 0,
-
     swinging: false,
     swingTime: 0,
-    swingDuration: 0.24,
-    startX: initOffsetX,
-    startZ: 0,
+    swingDuration: 0.22,
+    leadAheadTime: 0,
+    startX,
     startY: 0,
+    startZ: 0,
     startYaw: 0,
-    targetX: initOffsetX,
-    targetZ: 0,
+    targetX: startX,
     targetY: 0,
+    targetZ: 0,
     targetYaw: 0,
     peakHeight: 0.14,
-
     contactWeight: 1,
     liftRatio: 0,
   };
 }
 
-/**
- * Evaluates a smooth C2 keyframe curve defined as [[t, value], ...].
- * Enables rich, staggered, overlapping human parkour poses without linear stiffness.
- */
 function sampleCurve(keys, t) {
   if (t <= keys[0][0]) return keys[0][1];
   const last = keys.length - 1;
@@ -71,73 +71,60 @@ function sampleCurve(keys, t) {
   for (let i = 0; i < last; i++) {
     const [t0, v0] = keys[i];
     const [t1, v1] = keys[i + 1];
-    if (t <= t1) {
-      const u = (t - t0) / Math.max(1e-5, t1 - t0);
-      return lerp(v0, v1, smootherstep(u));
+    if (t >= t0 && t <= t1) {
+      const k = (t - t0) / Math.max(1e-5, t1 - t0);
+      return v0 + (v1 - v0) * smootherstep(k);
     }
   }
   return keys[last][1];
 }
 
-/**
- * Rock-climber hold-and-reach waveform:
- * Holds solidly on grip for ~58% of cycle while body pulls past,
- * then lifts out & arcs smoothly up to the next hold for ~42%.
- * Returns { pos: -1..1 along climb axis, lift: 0..1 perpendicular outward }.
- */
 function climbStepWave(phase) {
   const p = ((phase % 1) + 1) % 1;
-  if (p < 0.58) {
-    // Locked solidly against wall, drifting downward relative to rising torso
-    const u = p / 0.58;
-    return { pos: lerp(1, -1, u), lift: 0 };
+  if (p < 0.56) {
+    return { pos: lerp(0.5, -0.5, p / 0.56), lift: 0 };
   }
-  // Lift off grip, arc smoothly outward & reach up to the next hold
-  const u = (p - 0.58) / 0.42;
-  return {
-    pos: lerp(-1, 1, smootherstep(u)),
-    lift: Math.sin(u * Math.PI),
-  };
+  const u = (p - 0.56) / 0.44;
+  return { pos: lerp(-0.5, 0.5, smootherstep(u)), lift: Math.sin(u * Math.PI) };
 }
 
 /**
- * GTA- & parkour-inspired procedural character animator:
- * - Dedicated transitions: Start lunge, L/R Stop heel-dig, 180° Plant-and-Cut pivot
- * - Dual-point heel+toe slope-conforming Foot IK (zero ramp clipping or hovering!)
- * - Wall-proximity arm brush / anti-clipping tuck
- * - Speed-Vault, Ledge Mantle, and Hand-over-Hand Wall Climb with world-space hand IK!
- * - Separated Upper/Lower body mask with anticipatory Head -> Chest -> Hip look-at
- * - Systemic physics impulse reactions (wall bumps, heavy landings, sharp cuts)
+ * Biomechanics-driven procedural 2-bone IK animator:
+ * - Strict FK parent-child leg hierarchy (rotations only, zero limb separation — P0-1)
+ * - Clamped anatomical neck/head Look-At during climbs & hangs (P0-2)
+ * - Ledge-Hand IK & Wall-Contact Foot IK ray snapping (Section 5A)
+ * - Distinct multi-beat animators for Vault, Low Mantle, Forearm Slam, Mid Catch,
+ *   Overhead Dead-Hang, and vertical Wall Climb
+ * - Velocity-indexed airborne poses + anticipatory ledge reach (P1-4 / P2-2)
+ * - Wingspan heavy stumble recovery & crouched sprint drive exit (P1-1 / P1-4)
  */
 export class GaitAnimator {
   constructor(rig) {
     this.rig = rig;
+    this.onDustEvent = null;
+
     this.leftFoot = createFootState(1, RIG_CONFIG.hipHalfWidth);
     this.rightFoot = createFootState(-1, -RIG_CONFIG.hipHalfWidth);
 
     this.gaitPhase = 0;
-    this.playbackTimeScale = 1.0;
     this.idleTime = 0;
     this.lastSteppedSide = -1;
     this.stepCooldown = 0;
-    this.onDustEvent = null;
+    this.jumpLeadSide = 1;
+    this.playbackTimeScale = 1.0;
 
-    // Cross-fade snapshot state so parkour & mode transitions never pop for 1 frame
+    // Quaternion-only inertial cross-fade buffer (never lerps limb translations!)
     this._lastMode = 'idle';
     this._fadeTime = 1.0;
-    this._fadeDuration = 0.13;
-    this._snapHipPos = new THREE.Vector3();
+    this._fadeDuration = 0.22;
     this._snapQuats = {};
-    this._snapPos = {};
-    for (const name of Object.keys(this.rig.bones)) {
-      this._snapQuats[name] = new THREE.Quaternion();
-      this._snapPos[name] = new THREE.Vector3();
+    this._snapHipsPos = new THREE.Vector3(0, RIG_CONFIG.neutralHipHeight, 0);
+    for (const [name, bone] of Object.entries(this.rig.bones)) {
+      this._snapQuats[name] = bone.quaternion.clone();
     }
 
     this.airBlendSpring = new SpringScalar(0);
     this.landDipSpring = new SpringScalar(0);
-    this.jumpLeadSide = 1;
-
     this.stopBraceSpring = new SpringScalar(0);
     this.pivotDipSpring = new SpringScalar(0);
 
@@ -151,7 +138,8 @@ export class GaitAnimator {
     this.impulseArmSpring = new SpringScalar(0);
     this.edgeArmFlareSpring = new SpringScalar(0);
     this.parkourJoltSpring = new SpringScalar(0);
-    this.landWideSpring = new SpringScalar(0);
+    this.stumbleWingspanSpring = new SpringScalar(0);
+    this.stumblePitchSpring = new SpringScalar(0);
 
     this.hipYSpring = new SpringScalar(RIG_CONFIG.neutralHipHeight);
     this.hipSwaySpring = new SpringScalar(0);
@@ -165,10 +153,10 @@ export class GaitAnimator {
 
     this.armSwingLSpring = new SpringScalar(0);
     this.armSwingRSpring = new SpringScalar(0);
-    this.elbowLSpring = new SpringScalar(-0.18);
-    this.elbowRSpring = new SpringScalar(-0.18);
-    this.armAbductLSpring = new SpringScalar(0.085);
-    this.armAbductRSpring = new SpringScalar(-0.085);
+    this.elbowLSpring = new SpringScalar(-0.28);
+    this.elbowRSpring = new SpringScalar(-0.34);
+    this.armAbductLSpring = new SpringScalar(0.09);
+    this.armAbductRSpring = new SpringScalar(-0.09);
     this.wristLSpring = new SpringScalar(-0.06);
     this.wristRSpring = new SpringScalar(-0.06);
 
@@ -190,21 +178,24 @@ export class GaitAnimator {
   reset(x = 0, z = 0, yaw = 0, y = 0) {
     const lx = Math.cos(yaw) * RIG_CONFIG.hipHalfWidth;
     const lz = -Math.sin(yaw) * RIG_CONFIG.hipHalfWidth;
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
 
-    Object.assign(this.leftFoot, createFootState(1, x + lx));
-    this.leftFoot.worldZ = z + lz;
+    // Subtle 8cm asymmetric natural idle stance (P2-1)
+    Object.assign(this.leftFoot, createFootState(1, x + lx + fx * 0.04));
+    this.leftFoot.worldZ = z + lz + fz * 0.04;
     this.leftFoot.surfaceY = y;
     this.leftFoot.worldY = y + RIG_CONFIG.ankleHeight;
-    this.leftFoot.yaw = yaw;
+    this.leftFoot.yaw = yaw + 0.06;
     this.leftFoot.targetX = this.leftFoot.worldX;
     this.leftFoot.targetZ = this.leftFoot.worldZ;
     this.leftFoot.targetY = y;
 
-    Object.assign(this.rightFoot, createFootState(-1, x - lx));
-    this.rightFoot.worldZ = z - lz;
+    Object.assign(this.rightFoot, createFootState(-1, x - lx - fx * 0.04));
+    this.rightFoot.worldZ = z - lz - fz * 0.04;
     this.rightFoot.surfaceY = y;
     this.rightFoot.worldY = y + RIG_CONFIG.ankleHeight;
-    this.rightFoot.yaw = yaw;
+    this.rightFoot.yaw = yaw - 0.08;
     this.rightFoot.targetX = this.rightFoot.worldX;
     this.rightFoot.targetZ = this.rightFoot.worldZ;
     this.rightFoot.targetY = y;
@@ -213,6 +204,8 @@ export class GaitAnimator {
     this.idleTime = 0;
     this.lastSteppedSide = -1;
     this.stepCooldown = 0;
+    this._lastMode = 'idle';
+    this._fadeTime = 1.0;
 
     this.airBlendSpring.reset(0);
     this.landDipSpring.reset(0);
@@ -227,10 +220,11 @@ export class GaitAnimator {
     this.impulseArmSpring.reset(0);
     this.edgeArmFlareSpring.reset(0);
     this.parkourJoltSpring.reset(0);
-    this.landWideSpring.reset(0);
+    this.stumbleWingspanSpring.reset(0);
+    this.stumblePitchSpring.reset(0);
 
     this.hipYSpring.reset(RIG_CONFIG.neutralHipHeight);
-    this.hipSwaySpring.reset(0);
+    this.hipSwaySpring.reset(0.012);
     this.hipTwistSpring.reset(0);
     this.hipTiltSpring.reset(0);
     this.spineTwistSpring.reset(0);
@@ -238,12 +232,12 @@ export class GaitAnimator {
     this.chestTwistSpring.reset(0);
     this.chestRollSpring.reset(0);
     this.headCounterYawSpring.reset(0);
-    this.armSwingLSpring.reset(0);
-    this.armSwingRSpring.reset(0);
-    this.elbowLSpring.reset(-0.18);
-    this.elbowRSpring.reset(-0.18);
-    this.armAbductLSpring.reset(0.085);
-    this.armAbductRSpring.reset(-0.085);
+    this.armSwingLSpring.reset(0.04);
+    this.armSwingRSpring.reset(-0.04);
+    this.elbowLSpring.reset(-0.28);
+    this.elbowRSpring.reset(-0.34);
+    this.armAbductLSpring.reset(0.09);
+    this.armAbductRSpring.reset(-0.09);
     this.wristLSpring.reset(-0.06);
     this.wristRSpring.reset(-0.06);
   }
@@ -272,7 +266,6 @@ export class GaitAnimator {
             smoothstep(l.walkSpeed, l.runSpeed, loco.speed)
           );
 
-    // Velocity-scaled animation playback rate (matches actual ground speed so slow jogs and fast sprints stay locked)
     const refSpeed = Math.max(0.25, wW * l.walkSpeed + wR * l.runSpeed + wS * l.sprintSpeed + wI * l.walkSpeed);
     this.playbackTimeScale = loco.speed < 0.08 ? 1.0 : clamp(loco.speed / refSpeed, 0.72, 1.38);
 
@@ -294,10 +287,6 @@ export class GaitAnimator {
     return level.getGroundInfoAt(x, z, refY, 0.44, 0.06);
   }
 
-  /**
-   * Dual-point heel + toe ground sampling so feet conform flush onto ramps,
-   * crests, and bottom entries with ZERO sinking or hovering!
-   */
   _sampleFootPlane(level, foot, refY) {
     const sinY = Math.sin(foot.yaw);
     const cosY = Math.cos(foot.yaw);
@@ -310,14 +299,12 @@ export class GaitAnimator {
     const heelY = level ? level.getGroundHeightAt(heelX, heelZ, refY, 0.44, 0.02) : 0;
     const toeY = level ? level.getGroundHeightAt(toeX, toeZ, refY, 0.44, 0.02) : 0;
 
-    // Only compute ramp pitch when heel and toe lie on a continuous sloped surface (< 0.22m diff)
     const diff = toeY - heelY;
     let slopePitch = 0;
     let surfaceY = midInfo.height;
     if (Math.abs(diff) < 0.22 && Math.abs(diff) > 0.008) {
       const span = RIG_CONFIG.heelOffset + RIG_CONFIG.ballOffset + RIG_CONFIG.toeLength * 0.5;
       slopePitch = clamp(-Math.atan2(diff, span), -0.45, 0.45);
-      // Lift slightly along the cosine/sine thickness so neither sole corner sinks!
       surfaceY = Math.max(midInfo.height, (heelY + toeY) * 0.5) + Math.abs(Math.sin(slopePitch)) * 0.026;
     }
 
@@ -335,7 +322,7 @@ export class GaitAnimator {
     const leftZ = -Math.sin(yaw);
     const x = loco.position.x + leftX * (side * stanceHalfWidth) + loco.velocity.x * lookAheadTime;
     const z = loco.position.z + leftZ * (side * stanceHalfWidth) + loco.velocity.z * lookAheadTime;
-    const info = this._sampleSurface(level, x, z, loco.position.y);
+    const info = this._sampleSurface(level, x, z, loco.position.y + (loco.autoStepActive ? 0.55 : 0));
     return { x, y: info.height, z, yaw };
   }
 
@@ -361,7 +348,6 @@ export class GaitAnimator {
     foot.swingTime += dt;
     const rawT = clamp(foot.swingTime / foot.swingDuration, 0, 1);
 
-    // Predict where the hip will be at touchdown + desired forward lead (never pull the target behind the hip!)
     if (rawT < 0.88) {
       const remainingToLand = Math.max(0, (1 - rawT) * foot.swingDuration);
       const predictedLookAhead = remainingToLand + (foot.leadAheadTime || 0);
@@ -373,29 +359,29 @@ export class GaitAnimator {
       foot.targetYaw = expDampAngle(foot.targetYaw, ideal.yaw, steerRate, dt);
     }
 
-    const isRun = smoothstep(2.0, 5.2, loco.speed);
+    const isRun = smoothstep(1.9, 4.9, loco.speed);
     const horizT = lerp(smootherstep(rawT), Math.pow(smootherstep(rawT), 0.90), isRun * 0.65);
     foot.worldX = lerp(foot.startX, foot.targetX, horizT);
     foot.worldZ = lerp(foot.startZ, foot.targetZ, horizT);
     foot.yaw = foot.startYaw + deltaAngle(foot.startYaw, foot.targetYaw) * horizT;
 
-    // Sample actual ground beneath moving foot so swing never clips THROUGH a rising ramp!
-    const underY = level ? level.getGroundHeightAt(foot.worldX, foot.worldZ, loco.position.y, 0.46, 0.02) : 0;
+    const underY = level ? level.getGroundHeightAt(foot.worldX, foot.worldZ, loco.position.y, 0.50, 0.02) : 0;
     const baseFloor = Math.max(lerp(foot.startY, foot.targetY, horizT), underY);
 
-    const arcPow = lerp(0.86, 0.66, isRun);
+    // High rear heel recovery kick (P2-1: bends trailing knee ~115° rather than straight scissors!)
+    const arcPow = lerp(0.86, 0.60, isRun);
     const arc = Math.sin(Math.pow(rawT, arcPow) * Math.PI);
-    const extraStepClearance = Math.max(0, foot.targetY - foot.startY) * 0.42;
+    const extraStepClearance = Math.max(0, foot.targetY - foot.startY) * 0.45;
     foot.liftRatio = arc;
     foot.worldY = baseFloor + RIG_CONFIG.ankleHeight + arc * (foot.peakHeight + extraStepClearance);
 
-    const speedFactor = smoothstep(0.5, 6.5, loco.speed);
-    const pushAngle = 0.44 + speedFactor * 0.30;
-    const whipAngle = 0.34 + speedFactor * 0.32;
-    const strikeAngle = -0.18 + speedFactor * 0.04;
-    let targetPitch;
-    if (rawT < 0.38) targetPitch = lerp(pushAngle, whipAngle, smoothstep(0.0, 0.38, rawT));
-    else targetPitch = lerp(whipAngle, strikeAngle, smoothstep(0.38, 0.90, rawT));
+    const speedFactor = smoothstep(0.5, 6.2, loco.speed);
+    const pushAngle = 0.46 + speedFactor * 0.34;
+    const whipAngle = 0.38 + speedFactor * 0.38;
+    const strikeAngle = -0.16 + speedFactor * 0.04;
+    const targetPitch = rawT < 0.38
+      ? lerp(pushAngle, whipAngle, smoothstep(0.0, 0.38, rawT))
+      : lerp(whipAngle, strikeAngle, smoothstep(0.38, 0.90, rawT));
     foot.pitch = expDamp(foot.pitch, targetPitch, 26, dt);
     foot.roll = expDamp(foot.roll, 0, 18, dt);
 
@@ -413,8 +399,8 @@ export class GaitAnimator {
       foot.liftRatio = 0;
       foot.contactWeight = 1;
 
-      if (loco.speed > 5.4 && loco.isGrounded) {
-        const s = clamp((loco.speed - 5.2) / 3.4, 0.25, 0.85);
+      if (loco.speed > 4.9 && loco.isGrounded) {
+        const s = clamp((loco.speed - 4.7) / 2.8, 0.25, 0.85);
         this._emitDust(foot.worldX, foot.surfaceY, foot.worldZ, 2, s, -Math.sin(foot.yaw) * 0.4, -Math.cos(foot.yaw) * 0.4);
       }
     }
@@ -427,7 +413,6 @@ export class GaitAnimator {
       foot.worldZ += loco.velocity.z * skidFactor * dt;
     }
 
-    // Keep planted feet firmly on solid surface when balancing near an elevated ledge
     if (level && loco.position.y > 0.18 && loco.edgeInfo && loco.edgeInfo.weight > 0.08) {
       const clamped = level.clampFootToLedge(foot.worldX, foot.worldZ, loco.position.x, loco.position.z, loco.position.y);
       if (clamped.clamped) {
@@ -460,7 +445,7 @@ export class GaitAnimator {
       animPitch = -t * (0.18 - loco.runWeight * 0.04) * moving;
       targetToe = -animPitch;
     } else if (relFwd < -0.04 && moving > 0.1) {
-      const t = clamp((-relFwd - 0.04) / 0.34, 0, 1);
+      const t = clamp((-relFwd - 0.04) / 0.30, 0, 1);
       const roll = smoothstep(0, 1, t);
       animPitch = roll * (0.38 + loco.runWeight * 0.26 + loco.sprintWeight * 0.34) * moving;
       targetToe = -animPitch * 0.95;
@@ -480,15 +465,14 @@ export class GaitAnimator {
     const isRunning = smoothstep(LOCOMOTION_CONFIG.walkSpeed, LOCOMOTION_CONFIG.runSpeed, loco.speed);
     const isSprinting = smoothstep(LOCOMOTION_CONFIG.runSpeed, LOCOMOTION_CONFIG.sprintSpeed, loco.speed);
     const stepPeriod = cadence > 0.1 ? 1 / cadence : 0.42;
-    // Biomechanical duty factor is the fraction of a FULL 2-step gait cycle (L->L) a foot stays planted
     const cyclePeriod = stepPeriod * 2;
-    const stanceDuration = clamp(cyclePeriod * duty, 0.135, 0.56);
+    const stanceDuration = clamp(cyclePeriod * duty, 0.14, 0.56);
     const swingDuration = clamp(cyclePeriod * (1 - duty), 0.16, lerp(0.42, 0.34, isSprinting));
 
-    // Reach-safe half-span from hip (matches real human knee/hip geometry so stance never over-extends)
-    const maxReachSpan = lerp(0.36, 0.48, isRunning);
-    const idealHalfSpan = clamp(loco.speed * stanceDuration * 0.50, 0.09, maxReachSpan);
-    const leadAheadTime = loco.speed > 0.25 ? Math.min(idealHalfSpan / Math.max(0.25, loco.speed), 0.22) : 0;
+    // P2-1 sprint stride clamp: prevents over-extended 130° splits!
+    const maxReachSpan = lerp(0.32, 0.40, isRunning);
+    const idealHalfSpan = clamp(loco.speed * stanceDuration * 0.48, 0.09, maxReachSpan);
+    const leadAheadTime = loco.speed > 0.25 ? Math.min(idealHalfSpan / Math.max(0.25, loco.speed), 0.20) : 0;
 
     this.stepCooldown = Math.max(0, this.stepCooldown - dt);
 
@@ -506,27 +490,26 @@ export class GaitAnimator {
     const yawErrL = Math.abs(deltaAngle(this.leftFoot.yaw, idealL.yaw));
     const yawErrR = Math.abs(deltaAngle(this.rightFoot.yaw, idealR.yaw));
 
-    const moveThreshold = lerp(0.09, idealHalfSpan * 0.90, smoothstep(0.08, 0.85, loco.speed));
-    const maxSafeStanceReach = Math.max(0.42, Math.min(0.62, idealHalfSpan * 1.28));
+    // Rear hip extension clamp (-25° ≈ -0.37m behind hip!)
+    const moveThreshold = lerp(0.09, idealHalfSpan * 0.88, smoothstep(0.08, 0.85, loco.speed));
+    const maxSafeStanceReach = Math.max(0.38, Math.min(0.49, idealHalfSpan * 1.22));
     const yawThreshold = 0.44;
 
     const bothStance = !this.leftFoot.swinging && !this.rightFoot.swinging;
-    // Keep L & R strictly alternating while matching real flight-phase overlap at higher speeds
     const minInterval = stepPeriod * lerp(0.72, 0.58, isRunning);
 
     const allowEmergency = this.stepCooldown <= stepPeriod * 0.28;
     const lForced = !this.leftFoot.swinging && (
       (allowEmergency && errL > maxSafeStanceReach && relFwdL < 0.04) ||
-      (errL > maxSafeStanceReach * 1.48)
+      (relFwdL < -0.40)
     );
     const rForced = !this.rightFoot.swinging && (
       (allowEmergency && errR > maxSafeStanceReach && relFwdR < 0.04) ||
-      (errR > maxSafeStanceReach * 1.48)
+      (relFwdR < -0.40)
     );
 
     const lastFoot = this.lastSteppedSide === 1 ? this.leftFoot : this.rightFoot;
     const lastSwingProg = lastFoot.swinging ? lastFoot.swingTime / lastFoot.swingDuration : 1;
-    // Allow true running flight phase once the previously launched foot has progressed sufficiently
     const canOverlap = (isRunning > 0.15 || loco.speed > 2.2) && lastSwingProg > lerp(0.62, 0.44, isSprinting);
 
     if (lForced || rForced || ((bothStance || canOverlap) && this.stepCooldown <= 0)) {
@@ -536,7 +519,6 @@ export class GaitAnimator {
       if (lNeeds || rNeeds) {
         let pickLeft;
         if (lNeeds && rNeeds) {
-          // Strongly favor strict L/R alternation when both legs qualify
           const scoreL = errL + yawErrL * 0.25 + (this.lastSteppedSide === -1 ? 0.32 : 0);
           const scoreR = errR + yawErrR * 0.25 + (this.lastSteppedSide === 1 ? 0.32 : 0);
           pickLeft = scoreL >= scoreR;
@@ -544,10 +526,10 @@ export class GaitAnimator {
           pickLeft = lNeeds;
         }
 
-        // Extra anti-double-step guard when moving forward steadily
-        const otherIsFresh =
-          (pickLeft ? this.rightFoot.swinging && this.rightFoot.swingTime < stepPeriod * 0.45 : this.leftFoot.swinging && this.leftFoot.swingTime < stepPeriod * 0.45);
-        const emergencyOverride = (pickLeft && errL > maxSafeStanceReach * 1.48) || (!pickLeft && errR > maxSafeStanceReach * 1.48);
+        const otherIsFresh = pickLeft
+          ? this.rightFoot.swinging && this.rightFoot.swingTime < stepPeriod * 0.44
+          : this.leftFoot.swinging && this.leftFoot.swingTime < stepPeriod * 0.44;
+        const emergencyOverride = (pickLeft && relFwdL < -0.44) || (!pickLeft && relFwdR < -0.44);
 
         if (!otherIsFresh || emergencyOverride) {
           const chosen = pickLeft ? this.leftFoot : this.rightFoot;
@@ -561,7 +543,7 @@ export class GaitAnimator {
             loco.speed > 0.25 ? scaledDur + activeLead : 0
           );
           const stepDist = Math.hypot(target.x - chosen.worldX, target.z - chosen.worldZ);
-          const scaledHeight = stepHeight * clamp(stepDist / 0.26, 0.45, 1.12);
+          const scaledHeight = stepHeight * clamp(stepDist / 0.26, 0.45, 1.15);
           const finalDur = loco.speed > 0.3 ? swingDuration : clamp(0.19 + stepDist * 0.12, 0.17, 0.26);
           this._startStep(chosen, target, finalDur, scaledHeight, activeLead);
           this.stepCooldown = minInterval;
@@ -582,9 +564,8 @@ export class GaitAnimator {
     const leftZ = -Math.sin(yaw);
     const fwdX = Math.sin(yaw);
     const fwdZ = Math.cos(yaw);
-    // Slightly wider, staggered athletic stance to soak vertical shock cleanly
-    const widenedHalf = stanceHalfWidth + impact * 0.068;
-    const lead = clamp(loco.speed * 0.036 + impact * 0.06, 0.02, 0.25);
+    const widenedHalf = stanceHalfWidth + impact * 0.085;
+    const lead = clamp(loco.speed * 0.036 + impact * 0.06, 0.03, 0.25);
 
     const leadFoot = this.jumpLeadSide === 1 ? this.leftFoot : this.rightFoot;
     const trailFoot = this.jumpLeadSide === 1 ? this.rightFoot : this.leftFoot;
@@ -607,9 +588,9 @@ export class GaitAnimator {
       f.surfNy = plane.ny;
       f.surfNz = plane.nz;
       f.worldY = plane.surfaceY + RIG_CONFIG.ankleHeight;
-      f.pitch = plane.slopePitch + (mult > 0 ? -0.16 - impact * 0.08 : 0.10 + impact * 0.06);
+      f.pitch = plane.slopePitch + (mult > 0 ? -0.18 - impact * 0.08 : 0.12 + impact * 0.06);
       f.roll = plane.slopeRoll;
-      f.toeBend = mult > 0 ? 0.18 * impact : -0.14 * impact;
+      f.toeBend = mult > 0 ? 0.20 * impact : -0.16 * impact;
     }
   }
 
@@ -649,15 +630,20 @@ export class GaitAnimator {
     this._solveLegWorldIKCustomPole(suffix, targetWorld, _poleWorld, footPitch, footYaw, footRoll, toeBend);
   }
 
+  /**
+   * STRICT FK HIERARCHICAL ROTATION-ONLY Two-Bone IK (P0-1):
+   * thigh (child of hipSocket) -> shin (child of thigh) -> foot (child of shin) -> toe.
+   * ZERO .position writes on thigh, shin, or foot! Segments can NEVER detach!
+   */
   _solveLegWorldIKCustomPole(suffix, targetWorld, poleWorld, footPitch, footYaw, footRoll, toeBend) {
     const bones = this.rig.bones;
-    const root = this.rig.root;
     const hipSocket = bones[`hipSocket${suffix}`];
     const thigh = bones[`thigh${suffix}`];
     const shin = bones[`shin${suffix}`];
     const footBone = bones[`foot${suffix}`];
     const toeBone = bones[`toe${suffix}`];
 
+    hipSocket.updateWorldMatrix(true, false);
     hipSocket.getWorldPosition(_hipWorld);
 
     solveTwoBoneIK(
@@ -672,137 +658,168 @@ export class GaitAnimator {
       _clampedAnkleWorld
     );
 
-    _localPos.copy(_hipWorld);
-    root.worldToLocal(_localPos);
-    thigh.position.copy(_localPos);
-    thigh.quaternion.copy(_invRootQuat).multiply(_upperQuat);
+    hipSocket.getWorldQuaternion(_parentWorldQuat);
+    _parentWorldQuat.invert();
+    thigh.quaternion.copy(_parentWorldQuat).multiply(_upperQuat);
+    thigh.updateWorldMatrix(true, false);
 
-    _localPos.copy(_kneeWorld);
-    root.worldToLocal(_localPos);
-    shin.position.copy(_localPos);
-    shin.quaternion.copy(_invRootQuat).multiply(_lowerQuat);
-
-    _localPos.copy(_clampedAnkleWorld);
-    root.worldToLocal(_localPos);
-    footBone.position.copy(_localPos);
+    thigh.getWorldQuaternion(_parentWorldQuat);
+    _parentWorldQuat.invert();
+    shin.quaternion.copy(_parentWorldQuat).multiply(_lowerQuat);
+    shin.updateWorldMatrix(true, false);
 
     _eulerTmp.set(footPitch, footYaw, footRoll, 'YXZ');
     _footQuat.setFromEuler(_eulerTmp);
-    footBone.quaternion.copy(_invRootQuat).multiply(_footQuat);
+    shin.getWorldQuaternion(_parentWorldQuat);
+    _parentWorldQuat.invert();
+    footBone.quaternion.copy(_parentWorldQuat).multiply(_footQuat);
     toeBone.rotation.set(toeBend, 0, 0);
   }
 
+  /**
+   * Anatomical neck/head Look-At with strict human clamps (P0-2):
+   * Pitch clamped strictly within [-45° upward (-0.785 rad), +35° downward (+0.611 rad)]
+   * Yaw clamped within ±70° (±1.222 rad).
+   */
+  _applyNeckHeadLookAt(targetWorld) {
+    const c = LOCOMOTION_CONFIG;
+    const chest = this.rig.bones.chest;
+    const neck = this.rig.bones.neck;
+    const head = this.rig.bones.head;
+
+    chest.updateWorldMatrix(true, false);
+    neck.getWorldPosition(_headPos);
+    chest.getWorldQuaternion(_chestQuatInv).invert();
+
+    _toLook.subVectors(targetWorld, _headPos);
+    if (_toLook.lengthSq() < 1e-5) {
+      neck.rotation.set(0, 0, 0);
+      head.rotation.set(0, 0, 0);
+      return;
+    }
+    _toLook.applyQuaternion(_chestQuatInv).normalize();
+
+    const yaw = clamp(Math.atan2(_toLook.x, _toLook.z), -c.neckYawMax, c.neckYawMax);
+    const horiz = Math.hypot(_toLook.x, _toLook.z);
+    // Right-handed +Z forward: +rotation.x looks DOWN (-Y), -rotation.x looks UP (+Y)
+    const rawPitch = -Math.atan2(_toLook.y, Math.max(0.05, horiz));
+    const totalPitch = clamp(rawPitch, c.neckPitchUpMax, c.neckPitchDownMax);
+
+    neck.rotation.order = 'YXZ';
+    head.rotation.order = 'YXZ';
+    neck.rotation.set(totalPitch * 0.52, yaw * 0.48, 0);
+    head.rotation.set(totalPitch * 0.48, yaw * 0.52, 0);
+  }
+
+  /**
+   * Helper to snap a climbing/hanging foot to the actual vertical wall face (Section 5A).
+   */
+  _solveWallFootIK(suffix, level, wallX, wallZ, nx, nz, side, fy, poleWorld, yaw) {
+    const leftX = -nz;
+    const leftZ = nx;
+    const rayOx = wallX + nx * 0.42 + leftX * (side * 0.19);
+    const rayOz = wallZ + nz * 0.42 + leftZ * (side * 0.19);
+    const hit = level ? level.raycastHorizontalWall(rayOx, fy, rayOz, -nx, -nz, 0.55) : null;
+    const shoeOffset = 0.085;
+    if (hit) {
+      _targetWorld.set(hit.x + hit.nx * shoeOffset, fy, hit.z + hit.nz * shoeOffset);
+    } else {
+      _targetWorld.set(wallX + nx * shoeOffset + leftX * (side * 0.19), fy, wallZ + nz * shoeOffset + leftZ * (side * 0.19));
+    }
+    this._solveLegWorldIKCustomPole(suffix, _targetWorld, poleWorld, 0.30, yaw, 0, -0.32);
+  }
+
   // ------------------------------------------------------------------
-  // Dedicated Multi-Beat Human Parkour Animators
+  // Dedicated Multi-Beat Traversal Animators (Sections 2, 4, 5)
   // ------------------------------------------------------------------
-  _animateVault(loco) {
+
+  /** Tier 2: Anchored Side Speed-Vault (0.52s, hand IK locked [0.15, 0.65], 55° tilt, 85° free arm) */
+  _animateVault(loco, level) {
     const p = loco.parkour;
     const t = clamp(loco.modeTimer / Math.max(0.01, loco.modeDuration), 0, 1);
     const yaw = loco.yawSpring.value;
     const root = this.rig.root;
-    const h = p.handSide; // +1 left hand plants, -1 right hand plants
+    const h = p.handSide;
+    const cfg = TRAVERSAL_CONFIG.vault;
 
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
-    root.rotation.set(0, yaw, 0);
+    root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
-
-    // 5-beat overlapping human bench vault (1.08s):
-    // gather -> weight-absorbing hand plant -> staggered scissor sweep -> push-off -> cushioned absorb
-    const hipY = sampleCurve([
-      [0.00, 0.88], [0.16, 0.78], [0.34, 0.90], [0.54, 0.94], [0.74, 0.86], [0.88, 0.76], [1.00, 0.89]
-    ], t);
-    const hipPitch = sampleCurve([
-      [0.00, 0.14], [0.18, 0.34], [0.40, 0.44], [0.64, 0.36], [0.84, 0.18], [1.00, 0.14]
-    ], t);
-    const hipRoll = sampleCurve([
-      [0.00, 0.00], [0.22, h * 0.18], [0.46, h * 0.44], [0.68, h * 0.28], [0.86, 0.04], [1.00, 0.00]
-    ], t);
-    const hipYaw = sampleCurve([
-      [0.00, 0.00], [0.26, -h * 0.22], [0.52, -h * 0.34], [0.76, -h * 0.12], [1.00, 0.00]
-    ], t);
-
-    const spinePitch = sampleCurve([
-      [0.00, 0.10], [0.18, 0.28], [0.44, 0.32], [0.72, 0.22], [0.88, 0.20], [1.00, 0.12]
-    ], t);
-    const spineYaw = sampleCurve([
-      [0.00, 0.00], [0.28, h * 0.14], [0.54, h * 0.22], [0.80, 0.06], [1.00, 0.00]
-    ], t);
-    const headPitch = sampleCurve([
-      [0.00, -0.05], [0.18, -0.26], [0.48, -0.32], [0.78, -0.18], [1.00, -0.06]
-    ], t);
 
     const jolt = this.parkourJoltSpring.value;
-    this.rig.bones.hips.position.set(-h * sampleCurve([[0,0],[0.45,0.08],[0.78,0.02],[1,0]], t), hipY + jolt * 0.085, 0);
+    const hipY = sampleCurve([
+      [0.00, 0.86], [0.18, 0.82], [0.46, 0.86], [0.76, 0.84], [1.00, 0.80]
+    ], t) + jolt * 0.075;
+    const hipPitch = sampleCurve([
+      [0.00, 0.24], [0.22, 0.48], [0.55, 0.56], [0.85, 0.48], [1.00, 0.42]
+    ], t);
+    const hipRoll = h * sampleCurve([
+      [0.00, 0.0], [0.22, 0.48], [0.48, cfg.torsoTilt], [0.72, 0.52], [1.00, 0.08]
+    ], t);
+    const hipYaw = -h * sampleCurve([
+      [0.00, 0.0], [0.30, 0.34], [0.58, 0.26], [1.00, 0.0]
+    ], t);
+
+    this.rig.bones.hips.position.set(-h * sampleCurve([[0, 0], [0.48, 0.14], [1, 0]], t), hipY, 0);
     this.rig.bones.hips.rotation.order = 'YXZ';
-    this.rig.bones.hips.rotation.set(hipPitch - jolt * 0.14, hipYaw, hipRoll);
-    this.rig.bones.spine.rotation.set((spinePitch - jolt * 0.18) * 0.55, spineYaw * 0.55, -hipRoll * 0.32);
-    this.rig.bones.chest.rotation.set((spinePitch - jolt * 0.18) * 0.45, spineYaw * 0.65, -hipRoll * 0.24);
-    this.rig.bones.neck.rotation.set(headPitch * 0.55, -spineYaw * 0.4, 0);
-    this.rig.bones.head.rotation.set(headPitch * 0.45, -spineYaw * 0.35, 0);
+    this.rig.bones.hips.rotation.set(hipPitch, hipYaw, hipRoll);
+    this.rig.bones.spine.rotation.set(0.24, h * 0.16, -hipRoll * 0.30);
+    this.rig.bones.chest.rotation.set(0.20, h * 0.20, -hipRoll * 0.24);
     root.updateMatrixWorld(true);
-    _rootQuat.copy(root.quaternion);
-    _invRootQuat.copy(_rootQuat).invert();
+
+    // Look ahead past the barrier (clamped human limits!)
+    _lookWorld.set(p.landX - p.nx * 1.4, p.topY + 0.15, p.landZ - p.nz * 1.4);
+    this._applyNeckHeadLookAt(_lookWorld);
 
     const plantSuffix = h === 1 ? 'L' : 'R';
     const freeSuffix = h === 1 ? 'R' : 'L';
-    const leftX = -p.nz;
-    const leftZ = p.nx;
+    const [ikStart, ikEnd] = cfg.handIkWindow;
+    const plantBlend = t < ikStart
+      ? smoothstep(0.0, ikStart, t)
+      : t > ikEnd
+        ? 1 - smoothstep(ikEnd, Math.min(0.95, ikEnd + 0.22), t)
+        : 1;
 
-    // Planting palm locks SOLIDLY onto the bench surface during [0.16..0.68], reaches in before, lifts off after!
-    const plantBlend = sampleCurve([
-      [0.00, 0.0], [0.16, 1.0], [0.64, 1.0], [0.80, 0.0], [1.00, 0.0]
-    ], t);
-    const plantX = p.wallX - p.nx * 0.24 + leftX * (h * 0.16);
-    const plantZ = p.wallZ - p.nz * 0.24 + leftZ * (h * 0.16);
-    const plantY = p.topY + 0.06;
-
-    if (plantBlend > 0.05) {
-      const armPole = _poleWorld.set(p.nx * 0.72 + leftX * (h * 0.35), 0.18, p.nz * 0.72 + leftZ * (h * 0.35)).normalize();
-      const target = _targetWorld.set(plantX, plantY + (1 - plantBlend) * 0.26, plantZ);
+    const handSurf = level ? level.sampleLedgeSurface(p.handAnchorX, p.handAnchorZ, p.topY) : { y: p.topY };
+    const armPole = _poleWorld.set(p.nx * 0.55, -0.30, p.nz * 0.55).normalize();
+    if (plantBlend > 0.06) {
+      const target = _targetWorld.set(p.handAnchorX, handSurf.y + 0.045 + (1 - plantBlend) * 0.22, p.handAnchorZ);
       this._solveArmWorldIK(plantSuffix, target, armPole);
-      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.65 * plantBlend, 0, 0);
+      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.72 * plantBlend, 0, 0);
     } else {
       const upper = this.rig.bones[`upperArm${plantSuffix}`];
       upper.rotation.order = 'ZYX';
-      upper.rotation.set(sampleCurve([[0,-0.45],[0.15,-1.05],[0.80,-0.75],[1.0,-0.35]], t), 0, h * 0.18);
-      this.rig.bones[`forearm${plantSuffix}`].rotation.set(sampleCurve([[0,-0.85],[0.8,-1.15],[1,-0.95]], t), 0, 0);
-      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.1, 0, 0);
+      upper.rotation.set(-0.65, 0, h * 0.24);
+      this.rig.bones[`forearm${plantSuffix}`].rotation.set(-1.10, 0, 0);
+      this.rig.bones[`hand${plantSuffix}`].rotation.set(-0.10, 0, 0);
     }
 
-    // Free arm sweeps forward & outward for expressive athletic counterbalance
+    // Free arm abducted ~85° outward as rotational counterweight!
     const freeUpper = this.rig.bones[`upperArm${freeSuffix}`];
     freeUpper.rotation.order = 'ZYX';
-    freeUpper.rotation.set(
-      sampleCurve([[0, 0.35], [0.24, -0.65], [0.52, -1.28], [0.78, -0.75], [1.0, 0.28]], t),
-      0,
-      -h * sampleCurve([[0, 0.12], [0.25, 0.38], [0.52, 0.68], [0.80, 0.28], [1.0, 0.12]], t)
-    );
-    this.rig.bones[`forearm${freeSuffix}`].rotation.set(
-      sampleCurve([[0, -1.15], [0.50, -0.72], [1.0, -1.22]], t),
-      0,
-      0
-    );
+    const abd = cfg.freeArmAbduction * sampleCurve([[0, 0.25], [0.28, 0.95], [0.62, 1.0], [1.0, 0.35]], t);
+    freeUpper.rotation.set(sampleCurve([[0, 0.25], [0.42, -0.55], [1.0, 0.22]], t), 0, -h * abd);
+    this.rig.bones[`forearm${freeSuffix}`].rotation.set(sampleCurve([[0, -0.95], [0.50, -0.45], [1.0, -1.05]], t), 0, 0);
 
-    // Staggered SCISSOR legs: lead leg sweeps cleanly sideways over bench FIRST, trail leg follows ~0.10s behind!
+    // Lateral tucked leg sweep to opposite side of planted hand!
     const sideDir = -h;
     const leadSfx = sideDir === 1 ? 'L' : 'R';
     const trailSfx = sideDir === 1 ? 'R' : 'L';
+    root.updateMatrixWorld(true);
 
-    // Lead leg (higher, earlier peak!)
-    const leadX = sideDir * sampleCurve([[0, 0.10], [0.20, 0.22], [0.44, 0.56], [0.68, 0.38], [0.86, 0.12], [1.0, 0.10]], t);
-    const leadY = sampleCurve([[0, 0.08], [0.18, 0.26], [0.42, 0.66], [0.64, 0.50], [0.84, 0.10], [1.0, 0.09]], t);
-    const leadZ = sampleCurve([[0, 0.14], [0.22, -0.18], [0.46, 0.16], [0.70, 0.34], [0.88, 0.18], [1.0, 0.06]], t);
+    const leadX = sideDir * sampleCurve([[0, 0.10], [0.22, 0.34], [0.48, 0.62], [0.76, 0.32], [1.0, 0.10]], t);
+    const leadY = sampleCurve([[0, 0.10], [0.22, 0.38], [0.48, 0.56], [0.76, 0.28], [1.0, 0.12]], t);
+    const leadZ = sampleCurve([[0, 0.18], [0.48, 0.24], [0.82, 0.28], [1.0, 0.16]], t);
     _targetWorld.set(leadX, leadY, leadZ);
     root.localToWorld(_targetWorld);
-    this._solveLegWorldIK(leadSfx, _targetWorld, sampleCurve([[0,-0.15],[0.45,0.42],[0.80,-0.18],[1.0,0.0]], t), yaw, 0, 0);
+    this._solveLegWorldIK(leadSfx, _targetWorld, 0.22, yaw, 0, 0);
 
-    // Trailing leg (follows ~0.11 later!)
-    const trailX = -sideDir * 0.10 + sideDir * sampleCurve([[0, 0.0], [0.30, 0.16], [0.56, 0.50], [0.78, 0.28], [0.92, 0.02], [1.0, 0.0]], t);
-    const trailY = sampleCurve([[0, 0.10], [0.26, 0.18], [0.54, 0.62], [0.74, 0.44], [0.90, 0.10], [1.0, 0.09]], t);
-    const trailZ = sampleCurve([[0, -0.20], [0.30, -0.28], [0.58, -0.02], [0.80, 0.18], [0.94, 0.08], [1.0, -0.08]], t);
+    const trailX = sideDir * sampleCurve([[0, -0.10], [0.30, 0.20], [0.58, 0.52], [0.82, 0.22], [1.0, -0.08]], t);
+    const trailY = sampleCurve([[0, 0.08], [0.30, 0.26], [0.58, 0.50], [0.82, 0.24], [1.0, 0.08]], t);
+    const trailZ = sampleCurve([[0, -0.18], [0.54, 0.06], [1.0, -0.16]], t);
     _targetWorld.set(trailX, trailY, trailZ);
     root.localToWorld(_targetWorld);
-    this._solveLegWorldIK(trailSfx, _targetWorld, sampleCurve([[0,0.38],[0.54,0.52],[0.84,-0.12],[1.0,0.08]], t), yaw, 0, 0);
+    this._solveLegWorldIK(trailSfx, _targetWorld, 0.34, yaw, 0, 0);
 
     if (this.rig.contactShadow) {
       const dist = loco.distanceToGround;
@@ -812,138 +829,196 @@ export class GaitAnimator {
     }
   }
 
-  _animateMantle(loco) {
+  /** Tiers 3–6: Shared helper dispatching distinct biomechanics per ledge tier */
+  _animateLedgeTraversal(loco, level) {
     const p = loco.parkour;
-    // Start straight at Beat 3 (pull-up) when flowing out of wall climbing!
     const t = p.startFromClimb
-      ? lerp(0.28, 1.0, clamp(loco.modeTimer / Math.max(0.01, loco.modeDuration * 0.72), 0, 1))
+      ? lerp(0.32, 1.0, clamp(loco.modeTimer / Math.max(0.01, loco.modeDuration * 0.68), 0, 1))
       : clamp(loco.modeTimer / Math.max(0.01, loco.modeDuration), 0, 1);
 
     const yaw = loco.yawSpring.value;
     const root = this.rig.root;
-
-    root.position.set(loco.position.x, loco.position.y, loco.position.z);
-    root.rotation.set(0, yaw, 0);
-    root.updateMatrixWorld(true);
-
-    // 6-beat human ledge grab -> hang swing -> pause/look up -> pull-up heave -> knee hook & palm press -> stand!
-    const hipY = sampleCurve([
-      [0.00, 0.88], [0.16, 0.86], [0.32, 0.84], [0.56, 0.82], [0.74, 0.78], [0.88, 0.88], [1.00, RIG_CONFIG.neutralHipHeight]
-    ], t);
-    const hipPitch = sampleCurve([
-      [0.00, -0.10], [0.18, -0.14], [0.32, -0.06], [0.54, 0.18], [0.72, 0.46], [0.86, 0.18], [1.00, 0.00]
-    ], t);
-    const spinePitch = sampleCurve([
-      [0.00, -0.08], [0.20, -0.12], [0.36, -0.02], [0.56, 0.28], [0.74, 0.42], [0.88, 0.14], [1.00, 0.02]
-    ], t);
-    const headPitch = sampleCurve([
-      [0.00, -0.42], [0.24, -0.52], [0.48, -0.36], [0.70, -0.34], [0.86, -0.10], [1.00, 0.00]
-    ], t);
-
-    // Subtle lateral effort shift when hooking the LEFT leg up onto the ledge!
-    const hipSway = sampleCurve([
-      [0.00, 0.00], [0.32, 0.00], [0.56, -0.035], [0.72, 0.045], [0.88, 0.015], [1.00, 0.00]
-    ], t);
-
     const jolt = this.parkourJoltSpring.value;
-    this.rig.bones.hips.position.set(hipSway, hipY + jolt * 0.11, 0);
-    this.rig.bones.hips.rotation.order = 'YXZ';
-    this.rig.bones.hips.rotation.set(hipPitch - jolt * 0.22, 0, sampleCurve([[0,0],[0.62,0.06],[0.76,-0.08],[1,0]], t));
-    this.rig.bones.spine.rotation.set((spinePitch - jolt * 0.24) * 0.55, 0, 0);
-    this.rig.bones.chest.rotation.set((spinePitch - jolt * 0.24) * 0.45, 0, 0);
-    this.rig.bones.neck.rotation.set(headPitch * 0.55, 0, 0);
-    this.rig.bones.head.rotation.set(headPitch * 0.45, 0, 0);
-    root.updateMatrixWorld(true);
-    _rootQuat.copy(root.quaternion);
-    _invRootQuat.copy(_rootQuat).invert();
-
+    const side = p.handSide || 1;
     const leftX = -p.nz;
     const leftZ = p.nx;
 
-    // BOTH palms stay locked solidly on the exact ledge edge until Beat 5 (0.80 -> 0.96 release!)
-    const palmRelease = smoothstep(0.80, 0.97, t);
-    const palmSlideIn = smoothstep(0.46, 0.72, t) * 0.14; // Palms slide flat onto deck during press
+    root.position.set(loco.position.x, loco.position.y, loco.position.z);
+    root.quaternion.copy(loco.quaternion);
+    root.updateMatrixWorld(true);
+
+    // Tier-specific torso/hip profiles (stays crouched ~55° into sprint exit! Zero upright idle snap!)
+    let hipY = 0.85;
+    let hipPitch = 0.12;
+    let hipRoll = 0;
+    let spinePitch = 0.15;
+    let hipSway = 0;
+
+    if (p.tier === 'lowMantle') {
+      hipY = sampleCurve([[0.0, 0.84], [0.22, 0.72], [0.58, 0.68], [0.78, 0.70], [1.0, 0.76]], t) + jolt * 0.07;
+      hipPitch = sampleCurve([[0.0, 0.22], [0.35, 0.42], [0.68, 0.48], [1.0, 0.42]], t);
+      spinePitch = sampleCurve([[0.0, 0.20], [0.35, 0.44], [0.68, 0.56], [1.0, 0.52]], t); // ~55° crouched!
+      hipSway = side * sampleCurve([[0, 0], [0.45, 0.05], [1, 0]], t);
+    } else if (p.tier === 'forearmSlam') {
+      // Heavy chest/forearm slam -> 0.32s sag -> leg straddle -> crouched sprint drive
+      hipY = sampleCurve([[0.0, 0.88], [0.14, 0.80], [0.34, 0.84], [0.58, 0.74], [0.76, 0.72], [1.0, 0.78]], t) + jolt * 0.11;
+      hipPitch = sampleCurve([[0.0, 0.14], [0.16, 0.34], [0.42, 0.22], [0.66, 0.46], [1.0, 0.42]], t);
+      spinePitch = sampleCurve([[0.0, 0.18], [0.16, 0.44], [0.44, 0.28], [0.68, 0.52], [1.0, 0.48]], t);
+      hipRoll = side * sampleCurve([[0, 0], [0.52, 0.10], [0.76, -0.08], [1, 0]], t);
+    } else if (p.tier === 'midCatch') {
+      // Asymmetric hook + rapid knee hike
+      hipY = sampleCurve([[0.0, 0.86], [0.20, 0.82], [0.52, 0.78], [0.74, 0.74], [1.0, 0.80]], t) + jolt * 0.09;
+      hipPitch = sampleCurve([[0.0, 0.04], [0.32, 0.24], [0.65, 0.46], [1.0, 0.40]], t);
+      spinePitch = sampleCurve([[0.0, 0.06], [0.34, 0.28], [0.65, 0.50], [1.0, 0.46]], t);
+      hipSway = side * sampleCurve([[0, 0], [0.38, -0.045], [0.68, 0.05], [1, 0]], t);
+    } else {
+      // overheadHang: straight-arm dead-hang sag -> wall-foot steps -> staggered rollover -> crouched top-out
+      hipY = sampleCurve([[0.0, 0.90], [0.18, 0.88], [0.36, 0.84], [0.64, 0.78], [0.80, 0.74], [1.0, 0.80]], t) + jolt * 0.12;
+      hipPitch = sampleCurve([[0.0, -0.06], [0.22, -0.08], [0.48, 0.24], [0.72, 0.44], [1.0, 0.38]], t);
+      spinePitch = sampleCurve([[0.0, -0.04], [0.24, -0.04], [0.50, 0.28], [0.74, 0.48], [1.0, 0.42]], t);
+      hipSway = side * sampleCurve([[0, 0], [0.48, 0.04], [0.70, -0.04], [1, 0]], t);
+    }
+
+    this.rig.bones.hips.position.set(hipSway, hipY, 0);
+    this.rig.bones.hips.rotation.order = 'YXZ';
+    this.rig.bones.hips.rotation.set(hipPitch, 0, hipRoll);
+    this.rig.bones.spine.rotation.set(spinePitch * 0.54, 0, -hipRoll * 0.35);
+    this.rig.bones.chest.rotation.set(spinePitch * 0.46, 0, -hipRoll * 0.25);
+    root.updateMatrixWorld(true);
+
+    // P0-2: Damped anatomical Look-At targeting surface ahead of the edge!
+    _lookWorld.set(
+      p.ledgeX - p.nx * 0.40,
+      p.topY + 0.25,
+      p.ledgeZ - p.nz * 0.40
+    );
+    this._applyNeckHeadLookAt(_lookWorld);
+
+    // Ledge-Hand IK (snaps palms/forearms directly onto probed ledge surface heights!)
     const palmPole = _poleWorld.set(p.nx * 0.78, -0.25, p.nz * 0.78).normalize();
-    for (const [suffix, side] of [['L', 1], ['R', -1]]) {
-      if (palmRelease < 0.94) {
-        const hx = p.wallX - p.nx * (0.08 + palmSlideIn) + leftX * (side * 0.25);
-        const hz = p.wallZ - p.nz * (0.08 + palmSlideIn) + leftZ * (side * 0.25);
-        const hy = p.topY + 0.045 + palmRelease * 0.20;
+    const releaseAll = smoothstep(0.76, 0.94, t);
+    for (const [suffix, s] of [['L', 1], ['R', -1]]) {
+      const stagger = p.tier === 'lowMantle' ? (s === side ? 0.0 : 0.08)
+        : p.tier === 'midCatch' ? (s === side ? -0.05 : 0.06)
+        : (s === side ? 0.0 : 0.05);
+      const localRel = smoothstep(0.74 + stagger, 0.92 + stagger, t);
+      const latOff = s * (p.tier === 'forearmSlam' ? 0.29 : 0.24);
+      const slideIn = p.tier === 'forearmSlam'
+        ? lerp(0.24, 0.14, smoothstep(0.45, 0.72, t))
+        : smoothstep(0.42 + stagger, 0.68 + stagger, t) * 0.16;
+      const hx = p.wallX - p.nx * (0.06 + slideIn) + leftX * latOff;
+      const hz = p.wallZ - p.nz * (0.06 + slideIn) + leftZ * latOff;
+      const surf = level ? level.sampleLedgeSurface(hx, hz, p.topY) : { y: p.topY };
+      const hy = surf.y + 0.045 + localRel * 0.22;
+
+      if (releaseAll < 0.92) {
         this._solveArmWorldIK(suffix, _targetWorld.set(hx, hy, hz), palmPole);
-        this.rig.bones[`hand${suffix}`].rotation.set(lerp(-0.20, -0.95, palmSlideIn / 0.14), 0, 0);
+        const wristAngle = p.tier === 'forearmSlam' && t < 0.45 ? -1.15 : lerp(-0.22, -0.92, slideIn / 0.18);
+        this.rig.bones[`hand${suffix}`].rotation.set(wristAngle, 0, 0);
       } else {
         const u = this.rig.bones[`upperArm${suffix}`];
         u.rotation.order = 'ZYX';
-        u.rotation.set(lerp(-0.25, 0, (palmRelease - 0.94) / 0.06), 0, side * 0.09);
-        this.rig.bones[`forearm${suffix}`].rotation.set(-0.18, 0, 0);
-        this.rig.bones[`hand${suffix}`].rotation.set(-0.06, 0, 0);
+        u.rotation.set(-0.35, 0, s * 0.14);
+        this.rig.bones[`forearm${suffix}`].rotation.set(-0.85, 0, 0);
+        this.rig.bones[`hand${suffix}`].rotation.set(-0.08, 0, 0);
       }
     }
 
-    // Dangling legs -> swing during hang -> wall brace -> LEFT KNEE HOOK onto deck -> stand!
-    const swingZ = sampleCurve([
-      [0.00, -0.06], [0.16, 0.08], [0.28, -0.14], [0.46, 0.06], [0.68, 0.28], [0.84, 0.08], [1.00, 0.0]
-    ], t);
+    // Leg choreography: wall-contact foot IK during rise -> Foot IK glued to topY on final 30% (P1-2!)
+    const onRoof = smoothstep(0.65, 0.74, t);
+    const frogLeft = _poleWorld.set(-p.nx * 0.35 + leftX * 0.90, 0.22, -p.nz * 0.35 + leftZ * 0.90).normalize();
+    const poleL = new THREE.Vector3().copy(frogLeft);
+    const poleR = new THREE.Vector3(-p.nx * 0.35 - leftX * 0.90, 0.22, -p.nz * 0.35 - leftZ * 0.90).normalize();
 
-    // Left leg hooks UP onto the top deck first (0.54-0.78)!
-    const lY = sampleCurve([
-      [0.00, 0.08], [0.20, 0.16], [0.40, 0.28], [0.64, 0.46], [0.78, 0.14], [0.90, RIG_CONFIG.ankleHeight], [1.00, RIG_CONFIG.ankleHeight]
-    ], t);
-    const lZ = sampleCurve([
-      [0.00, -0.05], [0.22, 0.10], [0.42, 0.16], [0.66, 0.34], [0.80, 0.16], [0.92, 0.02], [1.00, 0.00]
-    ], t);
-    _targetWorld.set(0.14, lY, lZ + swingZ * 0.35);
-    root.localToWorld(_targetWorld);
-    this._solveLegWorldIK('L', _targetWorld, sampleCurve([[0,0.45],[0.30,0.28],[0.68,-0.16],[1,0]], t), yaw, 0, 0);
-
-    // Right leg trails/pushes against the wall face then lifts cleanly OVER the front lip onto the deck!
-    const rY = sampleCurve([
-      [0.00, 0.04], [0.22, 0.08], [0.44, 0.14], [0.64, 0.30], [0.76, 0.44], [0.88, 0.18], [0.96, RIG_CONFIG.ankleHeight], [1.00, RIG_CONFIG.ankleHeight]
-    ], t);
-    const rZ = sampleCurve([
-      [0.00, -0.10], [0.22, 0.04], [0.44, -0.12], [0.64, -0.20], [0.76, -0.10], [0.88, 0.04], [0.96, 0.00], [1.00, 0.00]
-    ], t);
-    _targetWorld.set(-0.14, rY, rZ + swingZ * 0.30);
-    root.localToWorld(_targetWorld);
-    this._solveLegWorldIK('R', _targetWorld, sampleCurve([[0,0.52],[0.45,0.40],[0.72,0.16],[0.88,-0.08],[1,0]], t), yaw, 0, 0);
+    if (onRoof > 0.2) {
+      // P1-2: Re-engage exact topY Foot IK during final 30% so zero levitation gap!
+      for (const [suffix, s] of [['L', 1], ['R', -1]]) {
+        const isLead = s === side;
+        const stepFwd = isLead ? sampleCurve([[0.65, -0.02], [0.80, 0.18], [1.0, 0.14]], t) : sampleCurve([[0.65, -0.18], [0.88, 0.04], [1.0, -0.12]], t);
+        const straddle = p.tier === 'forearmSlam' ? sampleCurve([[0.65, 0.44], [0.80, 0.36], [1.0, 0.12]], t) : 0.12;
+        const footWorldX = loco.position.x + leftX * (s * straddle) - p.nx * stepFwd;
+        const footWorldZ = loco.position.z + leftZ * (s * straddle) - p.nz * stepFwd;
+        const footGroundY = level ? level.getGroundHeightAt(footWorldX, footWorldZ, p.topY + 0.2, 0.35, 0.05) : p.topY;
+        const liftClear = !isLead ? Math.sin(clamp((t - 0.65) / 0.28, 0, 1) * Math.PI) * 0.20 : 0;
+        const targetY = lerp(Math.max(p.topY, footGroundY) + RIG_CONFIG.ankleHeight + liftClear, p.topY + RIG_CONFIG.ankleHeight + liftClear, 0.85);
+        this._solveLegWorldIK(suffix, _targetWorld.set(footWorldX, targetY, footWorldZ), 0, yaw, 0, 0);
+      }
+    } else if (p.tier === 'overheadHang' || p.tier === 'midCatch') {
+      // Wall-foot friction scramble steps actively pressing against concrete face!
+      const scrPhase = t * (p.tier === 'overheadHang' ? 2.4 : 1.4);
+      const wL = climbStepWave(scrPhase);
+      const wR = climbStepWave(scrPhase + 0.5);
+      const fyL = Math.max(0.18, loco.position.y + 0.18 + wL.pos * 0.24 + (side === 1 && p.tier === 'midCatch' ? 0.18 : 0));
+      const fyR = Math.max(0.18, loco.position.y + 0.18 + wR.pos * 0.24 + (side === -1 && p.tier === 'midCatch' ? 0.18 : 0));
+      this._solveWallFootIK('L', level, p.wallX, p.wallZ, p.nx, p.nz, 1, fyL, poleL, yaw);
+      this._solveWallFootIK('R', level, p.wallX, p.wallZ, p.nx, p.nz, -1, fyR, poleR, yaw);
+    } else if (p.tier === 'forearmSlam') {
+      // Shock-dangle slap -> wall kick -> wide lateral leg straddle (~60° abduction)
+      const kick = Math.sin(clamp((t - 0.22) / 0.35, 0, 1) * Math.PI) * 0.16;
+      const straddleOut = smoothstep(0.45, 0.65, t) * 0.32;
+      for (const [suffix, s, pole] of [['L', 1, poleL], ['R', -1, poleR]]) {
+        const fy = Math.max(0.16, loco.position.y + 0.16 + kick + (s === side ? 0.10 : 0));
+        const rayOx = p.wallX + p.nx * 0.44 + leftX * (s * (0.20 + straddleOut));
+        const rayOz = p.wallZ + p.nz * 0.44 + leftZ * (s * (0.20 + straddleOut));
+        const hit = level ? level.raycastHorizontalWall(rayOx, fy, rayOz, -p.nx, -p.nz, 0.55) : null;
+        if (hit && straddleOut < 0.18) {
+          _targetWorld.set(hit.x + hit.nx * 0.085, fy, hit.z + hit.nz * 0.085);
+        } else {
+          _targetWorld.set(rayOx - p.nx * 0.30, fy, rayOz - p.nz * 0.30);
+        }
+        this._solveLegWorldIKCustomPole(suffix, _targetWorld, pole, 0.32, yaw, 0, -0.3);
+      }
+    } else {
+      // lowMantle: immediate high knee (>100°) driving straight toward top lip!
+      for (const [suffix, s] of [['L', 1], ['R', -1]]) {
+        const isLead = s === side;
+        const localY = isLead ? sampleCurve([[0, 0.18], [0.45, 0.48], [0.65, 0.44]], t) : sampleCurve([[0, 0.06], [0.65, 0.22]], t);
+        const localZ = isLead ? sampleCurve([[0, 0.04], [0.55, 0.28], [0.65, 0.26]], t) : sampleCurve([[0, -0.14], [0.65, 0.06]], t);
+        _targetWorld.set(s * 0.14, localY, localZ);
+        root.localToWorld(_targetWorld);
+        this._solveLegWorldIK(suffix, _targetWorld, 0.14, yaw, 0, 0);
+      }
+    }
 
     if (this.rig.contactShadow) {
       this.rig.contactShadow.position.y = 0.008;
       this.rig.contactShadow.scale.setScalar(1.0);
-      this.rig.contactShadow.material.opacity = smoothstep(0.68, 0.96, t) * 0.95;
+      this.rig.contactShadow.material.opacity = onRoof * 0.92;
     }
   }
 
-  _animateClimb(loco) {
+  /** Vertical wall climb with real horizontal Wall-Contact Foot IK rays & clamped head look-at */
+  _animateClimb(loco, level) {
     const p = loco.parkour;
     const yaw = loco.yawSpring.value;
     const root = this.rig.root;
 
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
-    root.rotation.set(0, yaw, 0);
+    root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
-    // Stepped lock-and-heave rock-climber cycle (holds firmly while torso pulls past!)
     const handL = climbStepWave(loco.climbPhase);
     const handR = climbStepWave(loco.climbPhase + 0.5);
     const footL = climbStepWave(loco.climbPhase + 0.5);
     const footR = climbStepWave(loco.climbPhase);
 
-    // Pelvis shifts smoothly toward the actively pulling side + subtle heave bob
     const sway = (handL.pos - handR.pos) * -0.028;
-    const effortBob = (handL.lift + handR.lift) * 0.032;
+    const effortBob = (handL.lift + handR.lift) * 0.030;
 
     this.rig.bones.hips.position.set(sway, 0.90 + effortBob, 0);
     this.rig.bones.hips.rotation.order = 'YXZ';
-    this.rig.bones.hips.rotation.set(-0.08, (handL.pos - handR.pos) * 0.06, sway * 0.8);
-    this.rig.bones.spine.rotation.set(-0.06, -(handL.pos - handR.pos) * 0.05, -sway * 0.5);
-    this.rig.bones.chest.rotation.set(-0.09, -(handL.pos - handR.pos) * 0.04, 0);
-    // Head looks UP toward the reaching hand / top edge!
-    this.rig.bones.neck.rotation.set(-0.36, (handL.lift - handR.lift) * 0.14, 0);
-    this.rig.bones.head.rotation.set(-0.28, (handL.lift - handR.lift) * 0.12, 0);
+    this.rig.bones.hips.rotation.set(-0.06, (handL.pos - handR.pos) * 0.06, sway * 0.8);
+    this.rig.bones.spine.rotation.set(-0.04, -(handL.pos - handR.pos) * 0.05, -sway * 0.5);
+    this.rig.bones.chest.rotation.set(-0.06, -(handL.pos - handR.pos) * 0.04, 0);
     root.updateMatrixWorld(true);
-    _rootQuat.copy(root.quaternion);
-    _invRootQuat.copy(_rootQuat).invert();
+
+    // P0-2: Look upward toward the ledge edge (strictly clamped within -45°..+35°!)
+    _lookWorld.set(
+      p.wallX - p.nx * 0.35,
+      Math.min(p.topY + 0.25, loco.position.y + 2.05),
+      p.wallZ - p.nz * 0.35
+    );
+    this._applyNeckHeadLookAt(_lookWorld);
 
     const leftX = -p.nz;
     const leftZ = p.nx;
@@ -953,26 +1028,17 @@ export class GaitAnimator {
 
     for (const [suffix, side, w] of [['L', 1, handL], ['R', -1, handR]]) {
       const lift = w.lift * 0.14;
-      const hx = faceOffX + p.nx * lift + leftX * (side * 0.25);
-      const hz = faceOffZ + p.nz * lift + leftZ * (side * 0.25);
+      const hx = faceOffX + p.nx * lift + leftX * (side * 0.24);
+      const hz = faceOffZ + p.nz * lift + leftZ * (side * 0.24);
       const hy = Math.min(p.topY + 0.04, loco.position.y + 1.48 + w.pos * 0.24);
       this._solveArmWorldIK(suffix, _targetWorld.set(hx, hy, hz), poleArm);
       this.rig.bones[`hand${suffix}`].rotation.set(-0.25, 0, 0);
     }
 
-    for (const [suffix, side, w] of [['L', 1, footL], ['R', -1, footR]]) {
-      const lift = w.lift * 0.13;
-      const fx = faceOffX + p.nx * (0.04 + lift) + leftX * (side * 0.19);
-      const fz = faceOffZ + p.nz * (0.04 + lift) + leftZ * (side * 0.19);
-      const fy = Math.max(0.14, loco.position.y + 0.30 + w.pos * 0.24);
-
-      _poleWorld.set(
-        -p.nx * 0.30 + leftX * (side * 0.92),
-        0.24,
-        -p.nz * 0.30 + leftZ * (side * 0.92)
-      ).normalize();
-      this._solveLegWorldIKCustomPole(suffix, _targetWorld.set(fx, fy, fz), _poleWorld, 0.28, yaw, 0, -0.28);
-    }
+    const poleL = new THREE.Vector3(-p.nx * 0.30 + leftX * 0.92, 0.24, -p.nz * 0.30 + leftZ * 0.92).normalize();
+    const poleR = new THREE.Vector3(-p.nx * 0.30 - leftX * 0.92, 0.24, -p.nz * 0.30 - leftZ * 0.92).normalize();
+    this._solveWallFootIK('L', level, p.wallX, p.wallZ, p.nx, p.nz, 1, Math.max(0.16, loco.position.y + 0.30 + footL.pos * 0.24), poleL, yaw);
+    this._solveWallFootIK('R', level, p.wallX, p.wallZ, p.nx, p.nz, -1, Math.max(0.16, loco.position.y + 0.30 + footR.pos * 0.24), poleR, yaw);
 
     if (this.rig.contactShadow) {
       this.rig.contactShadow.material.opacity = 0.0;
@@ -999,36 +1065,38 @@ export class GaitAnimator {
   _capturePoseSnapshot() {
     for (const [name, bone] of Object.entries(this.rig.bones)) {
       this._snapQuats[name].copy(bone.quaternion);
-      this._snapPos[name].copy(bone.position);
     }
+    this._snapHipsPos.copy(this.rig.bones.hips.position);
     this._fadeTime = 0;
   }
 
+  /**
+   * Inertial quaternion-only cross-fade! NEVER interpolates thigh/shin/foot positions (P0-1).
+   */
   _applyPoseFade(dt) {
     if (this._fadeTime >= this._fadeDuration) return;
     this._fadeTime += dt;
     const alpha = smootherstep(clamp(this._fadeTime / this._fadeDuration, 0, 1));
     for (const [name, bone] of Object.entries(this.rig.bones)) {
       bone.quaternion.slerpQuaternions(this._snapQuats[name], bone.quaternion, alpha);
-      if (name === 'hips' || name.startsWith('thigh') || name.startsWith('shin') || name.startsWith('foot')) {
-        bone.position.lerpVectors(this._snapPos[name], bone.position, alpha);
-      }
     }
+    this.rig.bones.hips.position.lerpVectors(this._snapHipsPos, this.rig.bones.hips.position, alpha);
   }
 
   update(dt, loco, level) {
     this.idleTime += dt;
 
-    // Trigger smooth bone cross-fade whenever switching into or out of parkour modes
-    const isParkourMode = (m) => m === 'vault' || m === 'mantle' || m === 'climb';
+    // Trigger quaternion cross-fade on mode switches involving parkour!
     if (this._lastMode !== loco.locoMode) {
-      if (isParkourMode(this._lastMode) || isParkourMode(loco.locoMode)) {
+      if (isAnyParkourMode(this._lastMode) || isAnyParkourMode(loco.locoMode)) {
+        const cfg = TRAVERSAL_CONFIG[loco.locoMode] || TRAVERSAL_CONFIG[this._lastMode];
+        this._fadeDuration = cfg && cfg.blendSec ? cfg.blendSec : 0.22;
         this._capturePoseSnapshot();
       }
       this._lastMode = loco.locoMode;
     }
 
-    // Trigger dust & jolt events on parkour transitions and exact contact beats!
+    // Contact beat dust & jolt springs
     if (loco.justVaulted && loco.parkour) {
       this._emitDust(loco.parkour.wallX, loco.parkour.topY, loco.parkour.wallZ, 4, 0.72, -loco.parkour.nx * 0.5, -loco.parkour.nz * 0.5);
     }
@@ -1040,25 +1108,24 @@ export class GaitAnimator {
     }
     if (loco.parkourImpact) {
       const pi = loco.parkourImpact;
-      const mult = pi.kind === 'catch' ? -5.8 : pi.kind === 'plant' ? -4.2 : -3.2;
+      const mult = pi.kind === 'catch' ? -6.2 : pi.kind === 'plant' ? -4.4 : -3.4;
       this.parkourJoltSpring.velocity += mult * pi.strength;
       this._emitDust(pi.x, pi.y, pi.z, pi.kind === 'catch' ? 6 : 4, 0.55 + pi.strength * 0.75, pi.nx * 0.4, pi.nz * 0.4);
     }
     this.parkourJoltSpring.step(0, 0.14, dt);
 
-    // Delegate cleanly to dedicated parkour animators with cross-fade!
     if (loco.locoMode === 'vault' && loco.parkour) {
-      this._animateVault(loco);
+      this._animateVault(loco, level);
       this._applyPoseFade(dt);
       return;
     }
-    if (loco.locoMode === 'mantle' && loco.parkour) {
-      this._animateMantle(loco);
+    if (isLedgeTraversalMode(loco.locoMode) && loco.parkour) {
+      this._animateLedgeTraversal(loco, level);
       this._applyPoseFade(dt);
       return;
     }
     if (loco.locoMode === 'climb' && loco.parkour) {
-      this._animateClimb(loco);
+      this._animateClimb(loco, level);
       this._applyPoseFade(dt);
       return;
     }
@@ -1073,7 +1140,6 @@ export class GaitAnimator {
     }
     this._updateGaitPhase(dt, loco, params);
 
-    // Compute leg positions AFTER stepping update (eliminates 1-substep leg-to-arm phase lag!)
     const lFwd = (this.leftFoot.worldX - loco.position.x) * fwdX + (this.leftFoot.worldZ - loco.position.z) * fwdZ;
     const rFwd = (this.rightFoot.worldX - loco.position.x) * fwdX + (this.rightFoot.worldZ - loco.position.z) * fwdZ;
 
@@ -1092,46 +1158,42 @@ export class GaitAnimator {
     if (loco.justPivoted) {
       loco.stopFootSide = loco.pivotTurnSign === 1 ? -1 : 1;
       this.impulsePitchSpring.velocity -= 2.2 * loco.modeIntensity;
-      this.impulseRollSpring.velocity += loco.pivotTurnSign * -3.6 * loco.modeIntensity;
-      this.impulseDropSpring.velocity -= 1.15 * loco.modeIntensity;
-      this.impulseArmSpring.velocity += 5.0 * loco.modeIntensity;
+      this.impulseRollSpring.velocity += loco.pivotTurnSign * -2.8 * loco.modeIntensity;
+      this.impulseDropSpring.velocity -= 1.0 * loco.modeIntensity;
+      this.impulseArmSpring.velocity += 4.8 * loco.modeIntensity;
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, 6, 0.75 + loco.modeIntensity * 0.55, loco.velocity.x * 0.25, loco.velocity.z * 0.25);
     }
     if (loco.bumpEvent) {
       const b = loco.bumpEvent;
       this.impulsePitchSpring.velocity += b.localZ * 6.5 * b.strength;
-      this.impulseRollSpring.velocity += -b.localX * 6.0 * b.strength;
+      this.impulseRollSpring.velocity += -b.localX * 5.2 * b.strength;
       this.impulseDropSpring.velocity -= 1.3 * b.strength;
-      this.impulseArmSpring.velocity += 6.2 * b.strength;
+      this.impulseArmSpring.velocity += 6.0 * b.strength;
       this._emitDust(b.worldX, loco.groundHeight, b.worldZ, 4, 0.55 + b.strength * 0.65, b.nx, b.nz);
     }
     if (loco.justJumped) {
       this.jumpLeadSide = this.lastSteppedSide === 1 ? -1 : 1;
-      // Snappy athletic push-off extension + subtle backward dust burst off the edge/floor
       this.landDipSpring.velocity += 1.65;
       this.impulsePitchSpring.velocity += 1.9;
       this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, 5, 0.72, -fwdX * 0.45, -fwdZ * 0.45);
     }
     if (loco.justLanded) {
-      const impact = clamp(loco.landImpactSpeed / 10.2, 0.22, 1.0);
+      const impact = clamp(loco.landImpactSpeed / 10.0, 0.22, 1.0);
       const heavyCurve = impact * impact * 0.55 + impact * 0.45;
-      // Critically-damped squat depth (~0.13m light hop, ~0.21m full jump, ~0.30m high drop)
       this.landDipSpring.value = Math.min(this.landDipSpring.value, -0.095 * heavyCurve);
       this.landDipSpring.velocity = -5.2 * heavyCurve;
       this.impulsePitchSpring.velocity += 5.4 * heavyCurve;
-      this.impulseArmSpring.velocity += 7.4 * heavyCurve;
-      this.edgeArmFlareSpring.velocity += 5.2 * heavyCurve;
-      this.landWideSpring.value = Math.max(this.landWideSpring.value, 0.06 * heavyCurve);
+      this.impulseArmSpring.velocity += 7.2 * heavyCurve;
+      this.edgeArmFlareSpring.velocity += 5.0 * heavyCurve;
       this._syncFeetOnLanding(loco, level, params.stanceHalfWidth, heavyCurve);
-      this._emitDust(
-        loco.position.x,
-        loco.groundHeight,
-        loco.position.z,
-        Math.round(5 + heavyCurve * 9),
-        0.65 + heavyCurve * 1.05,
-        0,
-        0
-      );
+      this._emitDust(loco.position.x, loco.groundHeight, loco.position.z, Math.round(5 + heavyCurve * 9), 0.65 + heavyCurve * 1.0, 0, 0);
+    }
+    if (loco.heavyStumbleEvent) {
+      const s = loco.heavyStumbleEvent.strength;
+      // P1-4: 70-75° forward squat + 80-85° wingspan balance decaying over ~0.70s!
+      this.stumbleWingspanSpring.value = Math.max(this.stumbleWingspanSpring.value, 1.0);
+      this.stumblePitchSpring.value = Math.max(this.stumblePitchSpring.value, s * 0.85);
+      this.landDipSpring.value = Math.min(this.landDipSpring.value, -lerp(0.18, 0.30, s));
     }
     if (loco.landingEdgeHit) {
       const e = loco.landingEdgeHit;
@@ -1139,23 +1201,14 @@ export class GaitAnimator {
       const nlZ = -Math.sin(yaw);
       const inLocalX = e.nx * nlX + e.nz * nlZ;
       const inLocalZ = e.nx * fwdX + e.nz * fwdZ;
-      // Teeter slightly away from the drop-off edge & flare arms to catch balance!
       this.impulsePitchSpring.velocity += -inLocalZ * 5.8 * e.strength;
-      this.impulseRollSpring.velocity += inLocalX * 5.4 * e.strength;
-      this.landDipSpring.velocity -= 1.65 * e.strength;
-      this.edgeArmFlareSpring.velocity += 7.8 * e.strength;
-      this._emitDust(
-        loco.position.x - e.nx * 0.22,
-        loco.groundHeight,
-        loco.position.z - e.nz * 0.22,
-        6,
-        0.78 + e.strength * 0.65,
-        -e.nx * 0.6,
-        -e.nz * 0.6
-      );
+      this.impulseRollSpring.velocity += inLocalX * 4.8 * e.strength;
+      this.landDipSpring.velocity -= 1.6 * e.strength;
+      this.edgeArmFlareSpring.velocity += 7.5 * e.strength;
+      this._emitDust(loco.position.x - e.nx * 0.22, loco.groundHeight, loco.position.z - e.nz * 0.22, 6, 0.78 + e.strength * 0.65, -e.nx * 0.6, -e.nz * 0.6);
     }
 
-    const airBlend = this.airBlendSpring.step(loco.isGrounded ? 0 : 1, loco.isGrounded ? 0.055 : 0.052, dt);
+    const airBlend = this.airBlendSpring.step(loco.isGrounded ? 0 : 1, loco.isGrounded ? 0.085 : 0.052, dt);
     const landDip = this.landDipSpring.step(0, 0.205, dt);
     const stopBrace = this.stopBraceSpring.step(loco.locoMode === 'stop' ? loco.modeIntensity : 0, 0.09, dt);
     const pivotDip = this.pivotDipSpring.step(loco.locoMode === 'pivot' ? loco.modeIntensity : 0, 0.08, dt);
@@ -1164,21 +1217,25 @@ export class GaitAnimator {
     const impRoll = this.impulseRollSpring.step(0, 0.185, dt);
     const impDrop = this.impulseDropSpring.step(0, 0.145, dt);
     const impArm = clamp(this.impulseArmSpring.step(0, 0.19, dt), 0, 1.35);
-    const edgeTargetFlare = loco.isGrounded && loco.edgeInfo ? loco.edgeInfo.weight * (0.28 + Math.abs(Math.sin(this.idleTime * 2.8)) * 0.06) : 0;
+    const edgeTargetFlare = loco.isGrounded && loco.edgeInfo ? loco.edgeInfo.weight * (0.26 + Math.abs(Math.sin(this.idleTime * 2.8)) * 0.06) : 0;
     const edgeFlare = clamp(this.edgeArmFlareSpring.step(edgeTargetFlare, 0.14, dt), 0, 1.25);
-    this.landWideSpring.step(0, 0.24, dt);
+
+    const stumbleActive = loco.stumbleTimer > 0 ? clamp(loco.stumbleTimer / loco.stumbleDuration, 0, 1) * loco.stumbleStrength : 0;
+    const stumbleWing = this.stumbleWingspanSpring.step(stumbleActive, 0.18, dt);
+    const stumblePitch = this.stumblePitchSpring.step(stumbleActive * 0.72, 0.16, dt);
 
     const headLead = this.headLeadSpring.step(loco.headLeadYaw, 0.062, dt);
     const chestLead = this.chestLeadSpring.step(loco.chestLeadYaw, 0.095, dt);
-    const armBrace = this.armBraceSpring.step(Math.max(stopBrace * 0.9, pivotDip * 0.85, impArm * 0.85, edgeFlare * 0.45), 0.09, dt);
+    const armBrace = this.armBraceSpring.step(Math.max(stopBrace * 0.9, pivotDip * 0.85, impArm * 0.80, edgeFlare * 0.42), 0.09, dt);
 
     const root = this.rig.root;
     root.position.set(loco.position.x, loco.position.y, loco.position.z);
     root.quaternion.copy(loco.quaternion);
     root.updateMatrixWorld(true);
 
-    const breathWave = Math.sin(this.idleTime * 1.65);
-    const weightShift = Math.sin(this.idleTime * 0.65) * 0.013 * loco.idleWeight;
+    // Subtle 0.25 Hz natural idle breathing (P2-1)
+    const breathWave = Math.sin(this.idleTime * TWO_PI * 0.25);
+    const weightShift = (0.012 + Math.sin(this.idleTime * 0.55) * 0.010) * loco.idleWeight;
     const legSeparation = lFwd - rFwd;
 
     const moving = (1 - loco.idleWeight) * (1 - airBlend);
@@ -1190,15 +1247,18 @@ export class GaitAnimator {
     const reqDropR = Math.max(0, Math.hypot(rFwd, params.stanceHalfWidth * 0.15) - 0.16);
     const maxReqHorizontal = Math.max(reqDropL, reqDropR);
     const strideDrop =
-      Math.min(0.095, Math.max(0, maxReach - Math.sqrt(Math.max(0.25, maxReach * maxReach - maxReqHorizontal * maxReqHorizontal))) * 0.85) *
+      Math.min(0.088, Math.max(0, maxReach - Math.sqrt(Math.max(0.25, maxReach * maxReach - maxReqHorizontal * maxReqHorizontal))) * 0.85) *
       (1 - airBlend);
 
     const bobPhase = this.gaitPhase * TWO_PI * 2;
-    const walkBob = -Math.cos(bobPhase) * 0.024 * loco.walkWeight;
-    const runBob = Math.sin(bobPhase - 0.35) * (0.048 + sprintBlend * 0.022) * (loco.runWeight + loco.sprintWeight);
-    const idleBob = breathWave * 0.005 * loco.idleWeight;
+    const walkBob = -Math.cos(bobPhase) * 0.022 * loco.walkWeight;
+    // P2-1: 5-8cm vertical pelvis bounce during sprint
+    const runBob = Math.sin(bobPhase - 0.35) * (0.032 + sprintBlend * 0.008) * (loco.runWeight + loco.sprintWeight);
+    const idleBob = breathWave * 0.006 * loco.idleWeight;
     const crouchRunOffset = (loco.runWeight * 0.042 + loco.sprintWeight * 0.064) * (1 - airBlend);
     const transitionDrop = stopBrace * 0.075 + pivotDip * 0.105;
+    const gatherDip = loco.locoMode === 'jumpGather' ? 0.115 : 0; // P2-3 standing jump 0.08s gather!
+    const driveCrouch = loco.driveSprintTimer > 0 ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.11 : 0;
 
     const riseFactor = smoothstep(-0.5, 4.5, loco.velocity.y);
     const airHipOffset = lerp(-0.02, 0.055, riseFactor) * airBlend;
@@ -1208,50 +1268,72 @@ export class GaitAnimator {
       RIG_CONFIG.neutralHipHeight -
         strideDrop -
         crouchRunOffset -
-        transitionDrop +
+        transitionDrop -
+        gatherDip -
+        driveCrouch +
         (walkBob + runBob + idleBob) * (1 - airBlend) +
         airHipOffset +
         landDip +
         impDrop
     );
+    this.hipYSpring.step(targetHipY, landDip < -0.05 || gatherDip > 0 ? 0.038 : 0.055, dt);
 
-    this.hipYSpring.step(targetHipY, landDip < -0.05 ? 0.042 : 0.055, dt);
-
-    const swingFactor = clamp(legSeparation / 0.68, -1.35, 1.35) * (1 - airBlend);
+    const swingFactor = clamp(legSeparation / 0.62, -1.25, 1.25) * (1 - airBlend);
     const phaseSin = Math.sin(this.gaitPhase * TWO_PI);
 
     const targetHipSway =
       (weightShift + (phaseSin * 0.026 * loco.walkWeight + phaseSin * 0.012 * loco.runWeight)) * (1 - airBlend);
+    // P2-1: ±12° ribcage counter-rotation opposite pelvis yaw!
     const targetHipTwist =
-      swingFactor * (0.12 * loco.walkWeight + 0.14 * loco.runWeight + 0.17 * loco.sprintWeight) +
+      swingFactor * (0.12 * loco.walkWeight + 0.16 * loco.runWeight + 0.19 * loco.sprintWeight) +
       airBlend * this.jumpLeadSide * -0.14;
     const targetHipTilt =
-      ((this.leftFoot.liftRatio - this.rightFoot.liftRatio) * -0.058 * moving + weightShift * 0.8) * (1 - airBlend) +
+      ((this.leftFoot.liftRatio - this.rightFoot.liftRatio) * -0.056 * moving + weightShift * 0.8) * (1 - airBlend) +
       airBlend * this.jumpLeadSide * -0.06;
 
     this.hipSwaySpring.step(targetHipSway, 0.095, dt);
     this.hipTwistSpring.step(targetHipTwist, 0.085, dt);
     this.hipTiltSpring.step(targetHipTilt, 0.095, dt);
 
+    // P2-2: Freefall forward torso pitch (15-25°) when falling off ledges!
+    const freefallFactor = !loco.isGrounded && loco.airTime > 0.15 && loco.velocity.y < -1.0
+      ? smoothstep(-1.0, -5.0, loco.velocity.y)
+      : 0;
+    const freefallPitch = freefallFactor * 0.36; // ~20.6° forward pitch
+
+    // Drive-phase sprint pitch (~45-55° decaying into 18° sprint lean), attenuated if facing flush into a wall
+    const wallIntoDot = Math.max(0, -(fwdX * loco.wallProx.nx + fwdZ * loco.wallProx.nz));
+    const wallClearScale = 1 - clamp(loco.wallProx.weight * wallIntoDot * 1.4, 0, 1);
+    const drivePitchAdd = loco.driveSprintTimer > 0
+      ? clamp(loco.driveSprintTimer / 0.36, 0, 1) * 0.56 * wallClearScale
+      : 0;
+
+    // Clamped turn banking strictly within ±16° (P2-1)
+    const clampedBank = clamp(loco.leanRollSpring.value, -LOCOMOTION_CONFIG.maxBankAngle, LOCOMOTION_CONFIG.maxBankAngle);
+
     const hips = this.rig.bones.hips;
     hips.position.set(this.hipSwaySpring.value, this.hipYSpring.value, 0);
     hips.rotation.order = 'YXZ';
     hips.rotation.set(
-      loco.leanPitchSpring.value * 0.34 + Math.min(0, landDip) * -1.4 + impPitch * 0.25,
+      loco.leanPitchSpring.value * 0.32 + Math.min(0, landDip) * -1.2 + impPitch * 0.22 + stumblePitch * 0.36 + drivePitchAdd * 0.35 + gatherDip * 1.4,
       this.hipTwistSpring.value,
-      this.hipTiltSpring.value + loco.leanRollSpring.value * 0.44 + impRoll * 0.22
+      this.hipTiltSpring.value + clampedBank * 0.42 + impRoll * 0.20
     );
 
-    const targetSpineTwist = -targetHipTwist * 0.82 + chestLead * 0.45;
-    const targetChestTwist = -targetHipTwist * 0.90 + chestLead * 0.55;
-    const stepLeanPulse = Math.sin(bobPhase) * 0.032 * (loco.runWeight + loco.sprintWeight) * (1 - airBlend);
+    const targetSpineTwist = clamp(-targetHipTwist * 0.90 + chestLead * 0.45, -0.21, 0.21);
+    const targetChestTwist = clamp(-targetHipTwist * 0.95 + chestLead * 0.55, -0.21, 0.21);
+    const stepLeanPulse = Math.sin(bobPhase) * 0.028 * (loco.runWeight + loco.sprintWeight) * (1 - airBlend);
     const targetSpinePitch =
-      loco.leanPitchSpring.value * 0.66 +
+      loco.leanPitchSpring.value * 0.68 +
       stepLeanPulse +
       breathWave * 0.014 * loco.idleWeight * (1 - airBlend) +
-      Math.min(0, landDip) * -2.1 +
-      impPitch * 0.72;
-    const targetChestRoll = -this.hipTiltSpring.value * 0.68 + loco.leanRollSpring.value * 0.56 + impRoll * 0.78;
+      Math.min(0, landDip) * -1.8 +
+      impPitch * 0.68 +
+      stumblePitch * 0.85 +
+      drivePitchAdd * 0.65 +
+      freefallPitch * airBlend +
+      gatherDip * 1.8;
+    const targetChestRoll = clamp(-this.hipTiltSpring.value * 0.65 + clampedBank * 0.58 + impRoll * 0.65, -0.28, 0.28);
 
     this.spineTwistSpring.step(targetSpineTwist, 0.09, dt);
     this.spinePitchSpring.step(targetSpinePitch, 0.105, dt);
@@ -1267,44 +1349,43 @@ export class GaitAnimator {
 
     this.rig.bones.chest.rotation.order = 'YXZ';
     this.rig.bones.chest.rotation.set(
-      this.spinePitchSpring.value * 0.48 + breathWave * 0.018 * loco.idleWeight * (1 - airBlend),
+      this.spinePitchSpring.value * 0.48 + breathWave * 0.020 * loco.idleWeight * (1 - airBlend),
       this.chestTwistSpring.value,
       this.chestRollSpring.value
     );
 
+    // Anatomical head/neck counter-stabilization clamped strictly to [-45°..+35°] (P0-2)
     const targetHeadCounterYaw = clamp(-loco.yawRate * 0.10, -0.18, 0.18);
     this.headCounterYawSpring.step(targetHeadCounterYaw, 0.09, dt);
-
     const lowerTorsoYaw = this.hipTwistSpring.value + this.spineTwistSpring.value + this.chestTwistSpring.value;
-    const desiredHeadLocalYaw = headLead - lowerTorsoYaw * 0.85 + this.headCounterYawSpring.value;
+    const desiredHeadLocalYaw = clamp(headLead - lowerTorsoYaw * 0.85 + this.headCounterYawSpring.value, -LOCOMOTION_CONFIG.neckYawMax, LOCOMOTION_CONFIG.neckYawMax);
+    const desiredHeadLocalPitch = clamp(
+      -loco.leanPitchSpring.value * 0.38 - stumblePitch * 0.55 - drivePitchAdd * 0.42 - breathWave * 0.014 * loco.idleWeight * (1 - airBlend) - impPitch * 0.24,
+      LOCOMOTION_CONFIG.neckPitchUpMax,
+      LOCOMOTION_CONFIG.neckPitchDownMax
+    );
     this.rig.bones.neck.rotation.order = 'YXZ';
-    this.rig.bones.neck.rotation.set(
-      -loco.leanPitchSpring.value * 0.36 + Math.min(0, landDip) * 1.1 - impPitch * 0.28,
-      clamp(desiredHeadLocalYaw * 0.48, -0.45, 0.45),
-      -loco.leanRollSpring.value * 0.35 - impRoll * 0.25
-    );
+    this.rig.bones.neck.rotation.set(desiredHeadLocalPitch * 0.52, desiredHeadLocalYaw * 0.48, -clampedBank * 0.30);
     this.rig.bones.head.rotation.order = 'YXZ';
-    this.rig.bones.head.rotation.set(
-      -loco.leanPitchSpring.value * 0.34 - breathWave * 0.012 * loco.idleWeight * (1 - airBlend) - impPitch * 0.20,
-      clamp(desiredHeadLocalYaw * 0.52, -0.48, 0.48),
-      -loco.leanRollSpring.value * 0.25 - impRoll * 0.18
-    );
+    this.rig.bones.head.rotation.set(desiredHeadLocalPitch * 0.48, desiredHeadLocalYaw * 0.52, -clampedBank * 0.22);
 
-    const armGain = lerp(0.58, lerp(1.18, 1.48, sprintBlend), runBlend) * moving;
-    let targetArmL = swingFactor * armGain;
-    let targetArmR = -swingFactor * armGain;
+    // P2-1: Relaxed elbow oscillation (75° extended backswing -> 115° forward drive) & natural asymmetric idle!
+    const armGain = lerp(0.58, lerp(1.12, 1.38, sprintBlend), runBlend) * moving;
+    let targetArmL = (loco.idleWeight * 0.05) + swingFactor * armGain;
+    let targetArmR = (loco.idleWeight * -0.04) - swingFactor * armGain;
 
-    const baseElbow = lerp(-0.18, lerp(-1.46, -1.62, sprintBlend), runBlend);
+    // 15-20° relaxed elbows at idle (-0.26 to -0.35), oscillating -1.31 (75°) to -2.00 (115°) in sprint!
+    const baseElbow = lerp(-0.30, lerp(-1.45, -1.62, sprintBlend), runBlend);
     let targetElbowL =
-      baseElbow + swingFactor * (0.18 + 0.14 * runBlend) * moving + breathWave * 0.012 * loco.idleWeight * (1 - airBlend);
+      baseElbow - (swingFactor * 0.34 * runBlend) + breathWave * 0.016 * loco.idleWeight * (1 - airBlend);
     let targetElbowR =
-      baseElbow - swingFactor * (0.18 + 0.14 * runBlend) * moving + breathWave * 0.012 * loco.idleWeight * (1 - airBlend);
+      (baseElbow - 0.05 * loco.idleWeight) + (swingFactor * 0.34 * runBlend) + breathWave * 0.016 * loco.idleWeight * (1 - airBlend);
 
     const turnArmBias = clamp(loco.yawRate * 0.09, -0.18, 0.18) * runBlend;
-    let targetAbductL = 0.08 + runBlend * 0.055 + Math.max(0, turnArmBias) + breathWave * 0.01 * loco.idleWeight;
-    let targetAbductR = -0.08 - runBlend * 0.055 + Math.min(0, turnArmBias) - breathWave * 0.01 * loco.idleWeight;
+    let targetAbductL = 0.09 + runBlend * 0.055 + Math.max(0, turnArmBias) + breathWave * 0.012 * loco.idleWeight;
+    let targetAbductR = -0.09 - runBlend * 0.055 + Math.min(0, turnArmBias) - breathWave * 0.012 * loco.idleWeight;
 
-    // Wall-proximity arm tuck (fixes arms clipping into solid walls when brushing close!)
+    // Wall-proximity arm tuck
     const wp = loco.wallProx.weight;
     if (wp > 0.02) {
       targetArmL *= 1 - wp * 0.65;
@@ -1316,12 +1397,12 @@ export class GaitAnimator {
     }
 
     if (armBrace > 0.01) {
-      targetArmL = lerp(targetArmL, -0.58, armBrace * 0.72);
-      targetArmR = lerp(targetArmR, -0.58, armBrace * 0.72);
-      targetElbowL = lerp(targetElbowL, -1.05, armBrace * 0.72);
-      targetElbowR = lerp(targetElbowR, -1.05, armBrace * 0.72);
-      targetAbductL += armBrace * 0.34;
-      targetAbductR -= armBrace * 0.34;
+      targetArmL = lerp(targetArmL, -0.58, armBrace * 0.68);
+      targetArmR = lerp(targetArmR, -0.58, armBrace * 0.68);
+      targetElbowL = lerp(targetElbowL, -0.95, armBrace * 0.65);
+      targetElbowR = lerp(targetElbowR, -0.95, armBrace * 0.65);
+      targetAbductL += armBrace * 0.38;
+      targetAbductR -= armBrace * 0.38;
     }
 
     if (edgeFlare > 0.01 && airBlend < 0.3) {
@@ -1332,18 +1413,40 @@ export class GaitAnimator {
       targetElbowR = lerp(targetElbowR, -0.62, ef * 0.52);
     }
 
+    // P1-4: Heavy drop wingspan flail (~80-85° abduction decaying smoothly across 1-2 recovery strides!)
+    if (stumbleWing > 0.02 && airBlend < 0.35) {
+      const wf = stumbleWing * (1 - airBlend);
+      const wobble = Math.sin(this.idleTime * 11.5) * 0.14 * wf;
+      targetAbductL = lerp(targetAbductL, TRAVERSAL_CONFIG.heavyStumble.armAbduction + wobble, wf);
+      targetAbductR = lerp(targetAbductR, -TRAVERSAL_CONFIG.heavyStumble.armAbduction + wobble, wf);
+      targetElbowL = lerp(targetElbowL, -0.45, wf * 0.85);
+      targetElbowR = lerp(targetElbowR, -0.45, wf * 0.85);
+      targetArmL = lerp(targetArmL, -0.25 + wobble, wf * 0.65);
+      targetArmR = lerp(targetArmR, -0.25 - wobble, wf * 0.65);
+    }
+
+    // P1-4 & P2-2: Velocity-indexed airborne counterbalance + anticipatory ledge reach!
     if (airBlend > 0.01) {
       const lead = this.jumpLeadSide;
-      const fallFactor = smoothstep(0.5, -5.0, loco.velocity.y);
-      const airDriveArm = lerp(-1.15, -0.82, fallFactor);
-      const airBackArm = lerp(0.62, -0.35, fallFactor);
+      const vy = loco.velocity.y;
+      const ascentW = smoothstep(1.0, 3.2, vy);
+      const descentW = smoothstep(-0.8, -3.8, vy);
+      const apexW = clamp(1 - ascentW - descentW, 0, 1);
+      const windmill = Math.sin(this.idleTime * 7.2) * 0.24 * descentW;
 
-      targetArmL = lerp(targetArmL, lead === 1 ? airBackArm : airDriveArm, airBlend);
-      targetArmR = lerp(targetArmR, lead === 1 ? airDriveArm : airBackArm, airBlend);
-      targetElbowL = lerp(targetElbowL, lerp(-1.25, -0.82, fallFactor), airBlend);
-      targetElbowR = lerp(targetElbowR, lerp(-1.25, -0.82, fallFactor), airBlend);
-      targetAbductL = lerp(targetAbductL, lerp(0.22, 0.42, fallFactor), airBlend);
-      targetAbductR = lerp(targetAbductR, lerp(-0.22, -0.42, fallFactor), airBlend);
+      const airArmDriveL = lead === 1 ? 0.56 : -1.05;
+      const airArmDriveR = lead === -1 ? 0.56 : -1.05;
+      const airArmL = airArmDriveL * ascentW + (-0.28 + windmill * 0.5) * apexW + (-0.52 + windmill) * descentW;
+      const airArmR = airArmDriveR * ascentW + (-0.28 - windmill * 0.5) * apexW + (-0.52 - windmill) * descentW;
+      // Wide 55-75° arm abduction during apex & freefall!
+      const spread = 0.30 * ascentW + 1.12 * apexW + 1.24 * descentW;
+
+      targetArmL = lerp(targetArmL, airArmL, airBlend);
+      targetArmR = lerp(targetArmR, airArmR, airBlend);
+      targetElbowL = lerp(targetElbowL, lerp(-1.18, -0.58, descentW), airBlend);
+      targetElbowR = lerp(targetElbowR, lerp(-1.18, -0.58, descentW), airBlend);
+      targetAbductL = lerp(targetAbductL, spread, airBlend);
+      targetAbductR = lerp(targetAbductR, -spread, airBlend);
     }
 
     const targetWristL = -0.06 + (targetArmL - this.armSwingLSpring.value) * 0.35;
@@ -1351,10 +1454,11 @@ export class GaitAnimator {
 
     this.armSwingLSpring.step(targetArmL, 0.072, dt);
     this.armSwingRSpring.step(targetArmR, 0.072, dt);
-    this.elbowLSpring.step(targetElbowL, 0.078, dt);
-    this.elbowRSpring.step(targetElbowR, 0.078, dt);
-    this.armAbductLSpring.step(targetAbductL, 0.105, dt);
-    this.armAbductRSpring.step(targetAbductR, 0.105, dt);
+    this.elbowLSpring.step(clamp(targetElbowL, -2.05, -0.18), 0.078, dt);
+    this.elbowRSpring.step(clamp(targetElbowR, -2.05, -0.18), 0.078, dt);
+    const abdSmooth = stumbleWing > 0.15 ? 0.055 : 0.105;
+    this.armAbductLSpring.step(targetAbductL, abdSmooth, dt);
+    this.armAbductRSpring.step(targetAbductR, abdSmooth, dt);
     this.wristLSpring.step(clamp(targetWristL, -0.42, 0.35), 0.08, dt);
     this.wristRSpring.step(clamp(targetWristR, -0.42, 0.35), 0.08, dt);
 
@@ -1370,27 +1474,42 @@ export class GaitAnimator {
     this.rig.bones.handL.rotation.set(this.wristLSpring.value, 0, 0.03);
     this.rig.bones.handR.rotation.set(this.wristRSpring.value, 0, -0.03);
 
-    const speedAir = clamp(loco.speed / 7.5, 0, 1);
-    const fallBlend = smoothstep(1.2, -5.5, loco.velocity.y);
+    // Anticipatory Ledge Reach: whip BOTH arms forward/upward 0.15-0.20s before ledge contact!
+    if (airBlend > 0.25 && loco.anticipatoryLedge) {
+      const al = loco.anticipatoryLedge;
+      const leftX = -al.nz;
+      const leftZ = al.nx;
+      root.updateMatrixWorld(true);
+      const poleA = _poleWorld.set(al.nx * 0.65, -0.25, al.nz * 0.65).normalize();
+      for (const [sfx, s] of [['L', 1], ['R', -1]]) {
+        _targetWorld.set(al.ledgeX + leftX * (s * 0.23), al.topY + 0.08, al.ledgeZ + leftZ * (s * 0.23));
+        this._solveArmWorldIK(sfx, _targetWorld, poleA);
+      }
+    }
+
+    // Velocity-indexed airborne legs (ascent ~95° knee drive -> apex scissor -> descent stagger!)
+    const vy = loco.velocity.y;
+    const ascentW = smoothstep(1.0, 3.2, vy);
+    const descentW = smoothstep(-0.8, -3.8, vy);
+    const apexW = clamp(1 - ascentW - descentW, 0, 1);
     const lead = this.jumpLeadSide;
 
-    const leadLocalZ = lerp(0.30 + speedAir * 0.12, 0.16, fallBlend);
-    const leadLocalY = lerp(0.36, 0.14, fallBlend);
-    const trailLocalZ = lerp(-0.28 - speedAir * 0.10, -0.14, fallBlend);
-    const trailLocalY = lerp(0.18, 0.06, fallBlend);
+    const leadLocalZ = 0.44 * ascentW + 0.30 * apexW + 0.22 * descentW;
+    const leadLocalY = 0.42 * ascentW + 0.24 * apexW + 0.08 * descentW;
+    const trailLocalZ = -0.34 * ascentW - 0.22 * apexW - 0.12 * descentW;
+    const trailLocalY = 0.14 * ascentW + 0.20 * apexW + 0.16 * descentW;
 
-    this.airFootLX.step(params.stanceHalfWidth + 0.02, 0.08, dt);
-    this.airFootRX.step(-params.stanceHalfWidth - 0.02, 0.08, dt);
+    this.airFootLX.step(params.stanceHalfWidth + 0.03, 0.08, dt);
+    this.airFootRX.step(-params.stanceHalfWidth - 0.03, 0.08, dt);
     this.airFootLY.step(lead === 1 ? leadLocalY : trailLocalY, 0.075, dt);
     this.airFootLZ.step(lead === 1 ? leadLocalZ : trailLocalZ, 0.075, dt);
     this.airFootRY.step(lead === -1 ? leadLocalY : trailLocalY, 0.075, dt);
     this.airFootRZ.step(lead === -1 ? leadLocalZ : trailLocalZ, 0.075, dt);
-    this.airPitchLSpring.step(lead === 1 ? lerp(0.28, -0.15, fallBlend) : lerp(0.58, 0.10, fallBlend), 0.08, dt);
-    this.airPitchRSpring.step(lead === -1 ? lerp(0.28, -0.15, fallBlend) : lerp(0.58, 0.10, fallBlend), 0.08, dt);
+    this.airPitchLSpring.step(lead === 1 ? lerp(0.24, -0.18, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
+    this.airPitchRSpring.step(lead === -1 ? lerp(0.24, -0.18, descentW) : lerp(0.55, 0.10, descentW), 0.08, dt);
 
     root.updateMatrixWorld(true);
     _rootQuat.copy(root.quaternion);
-    _invRootQuat.copy(_rootQuat).invert();
 
     for (const [suffix, foot, ax, ay, az, ap] of [
       ['L', this.leftFoot, this.airFootLX.value, this.airFootLY.value, this.airFootLZ.value, this.airPitchLSpring.value],
@@ -1421,7 +1540,6 @@ export class GaitAnimator {
       this.rig.contactShadow.material.opacity = clamp(1.0 - dist * 0.34, 0.22, 1.0);
     }
 
-    // Smooth cross-fade when transitioning back out of parkour modes
     this._applyPoseFade(dt);
 
     this.footDebug.left.world.set(this.leftFoot.worldX, this.leftFoot.worldY, this.leftFoot.worldZ);

@@ -367,7 +367,7 @@ export class MannequinRig {
 
     const thigh = new THREE.Group();
     thigh.name = `thigh${suffix}`;
-    this.root.add(thigh);
+    hipSocket.add(thigh);
     this.bones[`thigh${suffix}`] = thigh;
 
     // Muscular contoured quad/hamstring silhouette
@@ -386,7 +386,8 @@ export class MannequinRig {
 
     const shin = new THREE.Group();
     shin.name = `shin${suffix}`;
-    this.root.add(shin);
+    shin.position.set(0, -c.thighLength, 0);
+    thigh.add(shin);
     this.bones[`shin${suffix}`] = shin;
 
     const kneeJoint = this._mesh(new THREE.SphereGeometry(0.062, 20, 16), this.jointMaterial, `KneeJoint${suffix}`);
@@ -408,7 +409,8 @@ export class MannequinRig {
 
     const foot = new THREE.Group();
     foot.name = `foot${suffix}`;
-    this.root.add(foot);
+    foot.position.set(0, -c.shinLength, 0);
+    shin.add(foot);
     this.bones[`foot${suffix}`] = foot;
 
     const ankleJoint = this._mesh(new THREE.SphereGeometry(0.043, 16, 12), this.jointMaterial, `AnkleJoint${suffix}`);

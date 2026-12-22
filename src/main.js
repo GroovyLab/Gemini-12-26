@@ -84,6 +84,9 @@ function bootstrap() {
       } else if (loco.landingEdgeHit) {
         followCam.addImpactImpulse(loco.landingEdgeHit.strength * 0.72, 'edge');
       }
+      if (loco.heavyStumbleEvent) {
+        followCam.addImpactImpulse(Math.min(1.0, loco.heavyStumbleEvent.strength * 0.95), 'edge');
+      }
       if (loco.parkourImpact) {
         followCam.addImpactImpulse(loco.parkourImpact.strength * 0.85, loco.parkourImpact.kind === 'catch' ? 'catch' : 'land');
       }
@@ -99,7 +102,7 @@ function bootstrap() {
       const vel = character.getVelocity();
       const yaw = character.getYaw();
 
-      followCam.update(rawDt, pos, vel, yaw, deltas, input.isDragging);
+      followCam.update(rawDt, pos, vel, yaw, deltas, input.isDragging, gymScene.level, character.locomotion);
       gymScene.followTarget(pos);
       debugVisuals.update(character);
 

@@ -168,27 +168,28 @@ export class LevelGeometry {
 
   _buildCourse() {
     // 1. Center Parkour Flow Lane (straight ahead from spawn!):
-    //    Vault Barrier (0.98m thin) -> Mantle Block (1.85m) -> Tall Climbable Wall (3.8m)
-    this._addBox(0, 4.6, 3.6, 0.56, 0.98, { mat: this.matAccent, topMat: this.matVaultTop });
+    //    Thin Vault Barrier (0.98m, 0.42m deep) -> Mantle Block (1.82m) -> Tall Climbable Wall (3.85m)
+    this._addBox(0, 4.6, 3.6, 0.42, 0.98, { mat: this.matAccent, topMat: this.matVaultTop });
     this._addBox(0, 9.2, 3.8, 2.5, 1.82, { mat: this.matSide, topMat: this.matVaultTop, climbable: false });
     this._addBox(0, 15.2, 5.0, 2.8, 3.85, { mat: this.matAccent, topMat: this.matVaultTop, climbable: true });
 
-    // 2. Left-side stepped blocks & speed-vault hurdles (+X is left facing +Z)
+    // 2. Left-side auto-step / low-mantle / mid-catch / rapid speed-vault combo lane (+X is left facing +Z)
     this._addBox(4.8, 4.6, 2.8, 2.0, 0.50);
     this._addBox(4.8, 7.2, 2.8, 2.2, 1.02, { mat: this.matAccent });
     this._addBox(4.8, 10.1, 3.0, 2.4, 1.58);
-    // Low side hurdle for rapid run-vault combos
-    this._addBox(4.8, 14.0, 3.2, 0.52, 0.88, { mat: this.matAccent, topMat: this.matVaultTop });
+    // Thin low hurdle for rapid run-vault combos
+    this._addBox(4.8, 14.0, 3.2, 0.40, 0.88, { mat: this.matAccent, topMat: this.matVaultTop });
 
-    // 3. Right-side smooth sloped ramp & overlook deck (-X is right facing +Z)
+    // 3. Right-side smooth sloped ramp -> overlook deck -> gap leap to chest-height catch block (-X is right facing +Z)
     this._addRamp(-5.4, 6.8, 2.9, 5.6, 0.0, 1.48, '+z');
     this._addBox(-5.4, 11.4, 3.1, 3.6, 1.48, { mat: this.matAccent });
+    this._addBox(-5.4, 16.4, 3.1, 2.6, 1.48, { mat: this.matSide, topMat: this.matVaultTop });
     // Connect overlook toward a side climbable pillar
     this._addBox(-9.0, 11.4, 2.4, 2.4, 2.75, { mat: this.matSide, topMat: this.matVaultTop, climbable: true });
 
-    // 4. Close quick-vault & bump walls near origin
-    this._addBox(3.8, 2.0, 2.2, 0.5, 0.90, { mat: this.matAccent, topMat: this.matVaultTop });
-    this._addBox(-8.6, 3.8, 1.4, 3.8, 3.1, { mat: this.matSide, topMat: this.matVaultTop, climbable: true });
+    // 4. Close quick-vault & climb/bump walls near origin
+    this._addBox(3.8, 2.0, 2.2, 0.40, 0.90, { mat: this.matAccent, topMat: this.matVaultTop });
+    this._addBox(-8.6, 3.8, 1.4, 3.8, 2.38, { mat: this.matSide, topMat: this.matVaultTop, climbable: true });
   }
 
   _rampHeightAt(ramp, x, z) {
@@ -314,20 +315,27 @@ export class LevelGeometry {
   }
 
   /**
-   * Detects the nearest climbable/vaultable/mantleable obstacle face ahead of the character.
-   * Returns { type: 'vault' | 'mantle' | 'climb', box, nx, nz, wallX, wallZ, topY,
-   *           ledgeX, ledgeZ, landX, landZ, dist, relHeight } or null.
+   * 4-Probe Traversal Geometry Scanner & 6-Tier State Classifier (Section 4):
+   * 1) Forward obstacle sweep (ankle -> +2.75m) -> wall normal & distance
+   * 2) Top-down ledge scan behind wall face -> exact P_ledge & relative height H_rel
+   * 3) Obstacle depth probe (0.55m inward) -> thin rail/barrier vs solid deck
+   * 4) Top clearance check -> ensures headroom to stand/crouch on top
+   *
+   * Tiers: 'autoStep' | 'vault' | 'lowMantle' | 'forearmSlam' | 'midCatch' | 'overheadHang' | 'climb'
    */
-  findParkourTarget(pos, dirX, dirZ, maxDist = 1.15) {
+  findParkourTarget(pos, dirX, dirZ, maxDist = 1.15, opts = {}) {
+    const isAirborne = Boolean(opts.isAirborne);
+    const horizSpeed = opts.horizSpeed ?? 0;
+    const capsuleRadius = opts.capsuleRadius ?? 0.34;
     let best = null;
     let bestDist = maxDist;
 
     for (let i = 0; i < this.boxes.length; i++) {
       const b = this.boxes[i];
       const relH = b.height - pos.y;
-      if (relH < 0.55) continue;
+      if (relH < 0.25) continue;
 
-      // Nearest point on box footprint to character center
+      // Probe 1: Forward obstacle sweep toward nearest footprint face
       const cx = Math.max(b.minX, Math.min(pos.x, b.maxX));
       const cz = Math.max(b.minZ, Math.min(pos.z, b.maxZ));
       const dx = pos.x - cx;
@@ -336,50 +344,64 @@ export class LevelGeometry {
 
       if (dist > bestDist || dist < 1e-4) continue;
 
-      // Determine cardinal outward normal of the approached face
       let nx = 0;
       let nz = 0;
-      if (Math.abs(dx) >= Math.abs(dz)) {
-        nx = dx > 0 ? 1 : -1;
-      } else {
-        nz = dz > 0 ? 1 : -1;
-      }
+      if (Math.abs(dx) >= Math.abs(dz)) nx = dx > 0 ? 1 : -1;
+      else nz = dz > 0 ? 1 : -1;
 
-      // Ensure character is facing roughly INTO this wall face
       const facingDot = -(dirX * nx + dirZ * nz);
-      if (facingDot < 0.42) continue;
+      if (facingDot < 0.40) continue;
 
-      // Compute exact ledge entry point & landing/far side point
-      const depthAlongNormal = nx !== 0 ? b.width : b.depth;
+      // Probe 2: Top-down ledge scan just behind the wall face
       const wallX = nx !== 0 ? (nx > 0 ? b.maxX : b.minX) : cx;
       const wallZ = nz !== 0 ? (nz > 0 ? b.maxZ : b.minZ) : cz;
+      const ledgeX = wallX - nx * 0.14;
+      const ledgeZ = wallZ - nz * 0.14;
+      const topY = this.getGroundHeightAt(ledgeX, ledgeZ, b.height + 0.2, 0.35, 0.02);
 
-      let type;
-      let landX;
-      let landZ;
-      let landY = b.height;
+      // Probe 3: Obstacle depth probe (0.55m past edge) -> thin barrier vs solid surface
+      const depthProbeX = wallX - nx * 0.55;
+      const depthProbeZ = wallZ - nz * 0.55;
+      const behindH = this.getGroundHeightAt(depthProbeX, depthProbeZ, topY + 0.15, 0.25, 0.0);
+      const depthAlongNormal = nx !== 0 ? b.width : b.depth;
+      const isThinBarrier = depthAlongNormal <= 0.48 || (topY - behindH > 0.35);
 
-      if (relH <= 1.28 && depthAlongNormal <= 1.1) {
-        // Thin waist-high barrier -> Speed Vault cleanly OVER to the far side!
+      // Probe 4: Top clearance check (make sure no taller box sits immediately on the landing spot)
+      const landCheckX = isThinBarrier ? wallX - nx * (depthAlongNormal + 0.72) : wallX - nx * 0.45;
+      const landCheckZ = isThinBarrier ? wallZ - nz * (depthAlongNormal + 0.72) : wallZ - nz * 0.45;
+      const headroomObstacle = this.getGroundHeightAt(landCheckX, landCheckZ, topY + 1.35, 0.1, -0.05);
+      if (headroomObstacle > topY + 0.45 && !isThinBarrier) continue;
+
+      // Exact top-down surface Y for landing foot placement
+      const landY = isThinBarrier
+        ? this.getGroundHeightAt(landCheckX, landCheckZ, topY, 0.35, 0.05)
+        : topY;
+
+      let type = null;
+      if (!isAirborne && relH >= 0.25 && relH <= 0.65 && horizSpeed >= 2.2) {
+        type = 'autoStep';
+      } else if (!isAirborne && relH >= 0.70 && relH <= 1.25 && isThinBarrier && horizSpeed >= 2.0) {
         type = 'vault';
-        const clearDist = depthAlongNormal + 0.72;
-        landX = wallX - nx * clearDist;
-        landZ = wallZ - nz * clearDist;
-        landY = this.getGroundHeightAt(landX, landZ, b.height, 0.35, 0.05);
-      } else if (relH <= 2.30) {
-        // Mid/high block -> Ledge Mantle up ONTO top surface!
-        type = 'mantle';
-        landX = wallX - nx * 0.52;
-        landZ = wallZ - nz * 0.52;
-        landY = b.height;
-      } else {
-        // Tall wall -> Grab & Climb UP hand-over-hand!
+      } else if (!isAirborne && relH >= 0.70 && relH <= 1.35 && !isThinBarrier) {
+        type = 'lowMantle';
+      } else if (isAirborne && relH >= 1.05 && relH <= 1.55 && !isThinBarrier && horizSpeed > 3.5) {
+        type = 'forearmSlam';
+      } else if (relH >= 1.25 && relH <= 2.05 && !isThinBarrier) {
+        type = 'midCatch';
+      } else if (relH >= 2.05 && relH <= 2.75 && !isThinBarrier) {
+        type = 'overheadHang';
+      } else if (relH > 2.75 && b.climbable) {
         type = 'climb';
-        landX = wallX - nx * 0.52;
-        landZ = wallZ - nz * 0.52;
-        landY = b.height;
+      } else if (isAirborne && relH >= 0.70 && relH <= 1.25 && isThinBarrier) {
+        type = 'vault';
+      } else if (relH >= 0.65 && relH <= 1.35 && !isThinBarrier) {
+        type = 'lowMantle';
       }
 
+      if (!type) continue;
+
+      // Guarantee hang root stays strictly OUTSIDE wall plane (P0-3)
+      const hangDist = capsuleRadius + 0.08;
       bestDist = dist;
       best = {
         type,
@@ -388,18 +410,181 @@ export class LevelGeometry {
         nz,
         wallX,
         wallZ,
-        ledgeX: wallX - nx * 0.09,
-        ledgeZ: wallZ - nz * 0.09,
-        topY: b.height,
-        landX,
+        hangX: wallX + nx * hangDist,
+        hangZ: wallZ + nz * hangDist,
+        ledgeX,
+        ledgeZ,
+        handAnchorX: wallX - nx * Math.min(depthAlongNormal * 0.5, 0.21),
+        handAnchorZ: wallZ - nz * Math.min(depthAlongNormal * 0.5, 0.21),
+        topY,
+        landX: landCheckX,
         landY,
-        landZ,
+        landZ: landCheckZ,
         dist,
         relHeight: relH,
+        depth: depthAlongNormal,
+        isThinBarrier,
       };
     }
 
     return best;
+  }
+
+  /**
+   * Probes exact top ledge surface height for left/right hand IK snapping (Section 5A).
+   */
+  sampleLedgeSurface(ledgeX, ledgeZ, refY) {
+    const info = this.getGroundInfoAt(ledgeX, ledgeZ, refY + 0.25, 0.35, 0.06);
+    return { y: info.height > 0.01 ? info.height : refY, nx: info.nx, ny: info.ny, nz: info.nz };
+  }
+
+  /**
+   * Horizontal wall-contact raycast for climbing Foot IK (Section 5A).
+   * Returns { hit, x, y, z, nx, nz, dist } so soles press flush against actual wall face.
+   */
+  raycastHorizontalWall(ox, oy, oz, dirX, dirZ, maxDist = 0.45) {
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const dx = dirX / len;
+    const dz = dirZ / len;
+    let bestT = maxDist;
+    let hit = null;
+
+    for (let i = 0; i < this.boxes.length; i++) {
+      const b = this.boxes[i];
+      if (oy < 0 || oy > b.height) continue;
+
+      let tMin = 0;
+      let tMax = bestT;
+      let hitNx = 0;
+      let hitNz = 0;
+
+      // X slab
+      if (Math.abs(dx) < 1e-6) {
+        if (ox < b.minX || ox > b.maxX) continue;
+      } else {
+        const inv = 1 / dx;
+        let t1 = (b.minX - ox) * inv;
+        let t2 = (b.maxX - ox) * inv;
+        let n1 = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; n1 = 1; }
+        if (t1 > tMin) { tMin = t1; hitNx = n1; hitNz = 0; }
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) continue;
+      }
+
+      // Z slab
+      if (Math.abs(dz) < 1e-6) {
+        if (oz < b.minZ || oz > b.maxZ) continue;
+      } else {
+        const inv = 1 / dz;
+        let t1 = (b.minZ - oz) * inv;
+        let t2 = (b.maxZ - oz) * inv;
+        let n1 = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; n1 = 1; }
+        if (t1 > tMin) { tMin = t1; hitNx = 0; hitNz = n1; }
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) continue;
+      }
+
+      if (tMin >= 0 && tMin < bestT) {
+        bestT = tMin;
+        hit = {
+          hit: true,
+          x: ox + dx * tMin,
+          y: oy,
+          z: oz + dz * tMin,
+          nx: hitNx,
+          nz: hitNz,
+          dist: tMin,
+        };
+      }
+    }
+    return hit;
+  }
+
+  /**
+   * Analytic swept-sphere (Minkowski-inflated AABB) camera anti-occlusion test (P0-4).
+   * Prevents camera clipping behind blocks or walls during drops and climbs.
+   */
+  sphereCastCamera(originX, originY, originZ, targetX, targetY, targetZ, radius = 0.22) {
+    const dx = targetX - originX;
+    const dy = targetY - originY;
+    const dz = targetZ - originZ;
+    const maxLen = Math.hypot(dx, dy, dz);
+    if (maxLen < 1e-4) return null;
+
+    let bestT = 1.0;
+    let bestNx = 0;
+    let bestNy = 0;
+    let bestNz = 0;
+    let hit = false;
+
+    for (let i = 0; i < this.boxes.length; i++) {
+      const b = this.boxes[i];
+      const minX = b.minX - radius;
+      const maxX = b.maxX + radius;
+      const minY = -radius;
+      const maxY = b.height + radius;
+      const minZ = b.minZ - radius;
+      const maxZ = b.maxZ + radius;
+
+      // Skip if camera origin is already slightly inside inflated margin to avoid self-lock
+      if (
+        originX > minX && originX < maxX &&
+        originY > minY && originY < maxY &&
+        originZ > minZ && originZ < maxZ
+      ) {
+        continue;
+      }
+
+      let tMin = 0;
+      let tMax = bestT;
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+
+      const slabs = [
+        [originX, dx, minX, maxX, 1, 0, 0],
+        [originY, dy, minY, maxY, 0, 1, 0],
+        [originZ, dz, minZ, maxZ, 0, 0, 1],
+      ];
+      let missed = false;
+      for (let s = 0; s < 3; s++) {
+        const [o, d, lo, hi, ax, ay, az] = slabs[s];
+        if (Math.abs(d) < 1e-6) {
+          if (o < lo || o > hi) { missed = true; break; }
+        } else {
+          const inv = 1 / d;
+          let t1 = (lo - o) * inv;
+          let t2 = (hi - o) * inv;
+          let sign = -1;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; sign = 1; }
+          if (t1 > tMin) { tMin = t1; nx = ax * sign; ny = ay * sign; nz = az * sign; }
+          if (t2 < tMax) tMax = t2;
+          if (tMin > tMax) { missed = true; break; }
+        }
+      }
+      if (!missed && tMin > 0.02 && tMin < bestT) {
+        bestT = tMin;
+        bestNx = nx;
+        bestNy = ny;
+        bestNz = nz;
+        hit = true;
+      }
+    }
+
+    if (!hit) return null;
+    return {
+      hit: true,
+      t: bestT,
+      dist: bestT * maxLen,
+      x: originX + dx * bestT,
+      y: originY + dy * bestT,
+      z: originZ + dz * bestT,
+      nx: bestNx,
+      ny: bestNy,
+      nz: bestNz,
+    };
   }
 
   /**
