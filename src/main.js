@@ -73,12 +73,22 @@ function bootstrap() {
         input.isJumpHeld()
       );
 
-      // Subtle camera impact feedback on heavy landings and wall bumps
-      if (character.locomotion.justLanded && character.locomotion.landImpactSpeed > 5.0) {
-        followCam.addImpactImpulse(Math.min(1.0, (character.locomotion.landImpactSpeed - 4.5) / 10.0));
+      // Tactile camera weight on jump push-off, heavy/edge landings, parkour catches, and wall bumps
+      const loco = character.locomotion;
+      if (loco.justJumped) {
+        followCam.addImpactImpulse(0.24, 'takeoff');
       }
-      if (character.locomotion.bumpEvent) {
-        followCam.addImpactImpulse(character.locomotion.bumpEvent.strength * 0.65);
+      if (loco.justLanded && loco.landImpactSpeed > 2.6) {
+        const s = Math.min(1.0, (loco.landImpactSpeed - 2.2) / 9.2);
+        followCam.addImpactImpulse(s * s * 0.4 + s * 0.6, loco.landingEdgeHit ? 'edge' : 'land');
+      } else if (loco.landingEdgeHit) {
+        followCam.addImpactImpulse(loco.landingEdgeHit.strength * 0.72, 'edge');
+      }
+      if (loco.parkourImpact) {
+        followCam.addImpactImpulse(loco.parkourImpact.strength * 0.85, loco.parkourImpact.kind === 'catch' ? 'catch' : 'land');
+      }
+      if (loco.bumpEvent) {
+        followCam.addImpactImpulse(loco.bumpEvent.strength * 0.65, 'land');
       }
 
       gymScene.dust.update(dt);

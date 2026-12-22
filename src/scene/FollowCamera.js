@@ -23,6 +23,8 @@ export class FollowCamera {
     // Subtle cinematic camera feel springs
     this.fovSpring = new SpringScalar(45);
     this.impactDipSpring = new SpringScalar(0);
+    this.impactPitchSpring = new SpringScalar(0);
+    this.impactSideSpring = new SpringScalar(0);
 
     this.minPitch = -0.02;
     this.maxPitch = 1.32;
@@ -33,8 +35,20 @@ export class FollowCamera {
     this.applyImmediate(0, 0, 0);
   }
 
-  addImpactImpulse(strength = 0.5) {
-    this.impactDipSpring.velocity -= clamp(strength, 0.1, 1.0) * 1.45;
+  addImpactImpulse(strength = 0.5, kind = 'land') {
+    const s = clamp(strength, 0.08, 1.0);
+    if (kind === 'takeoff') {
+      this.impactDipSpring.velocity += s * 0.65;
+      this.impactPitchSpring.velocity -= s * 0.14;
+      return;
+    }
+    const dipGain = kind === 'edge' ? 2.4 : kind === 'catch' ? 2.2 : 2.15;
+    this.impactDipSpring.velocity -= s * dipGain;
+    this.impactPitchSpring.velocity += s * (kind === 'catch' ? 0.34 : 0.28);
+    if (s > 0.32 || kind === 'edge' || kind === 'catch') {
+      const sign = Math.random() < 0.5 ? -1 : 1;
+      this.impactSideSpring.velocity += sign * s * 0.52;
+    }
   }
 
   setPreset(preset, characterYaw = 0) {
@@ -60,6 +74,8 @@ export class FollowCamera {
     this.targetDistance = 5.2;
     this.fovSpring.reset(45);
     this.impactDipSpring.reset(0);
+    this.impactPitchSpring.reset(0);
+    this.impactSideSpring.reset(0);
   }
 
   getForwardXZ() {
@@ -132,19 +148,25 @@ export class FollowCamera {
       this.camera.updateProjectionMatrix();
     }
 
-    this.impactDipSpring.step(0, 0.15, safeDt);
+    this.impactDipSpring.step(0, 0.145, safeDt);
+    this.impactPitchSpring.step(0, 0.155, safeDt);
+    this.impactSideSpring.step(0, 0.13, safeDt);
     this._writeCameraTransform();
   }
 
   _writeCameraTransform() {
     const dip = this.impactDipSpring.value;
-    const px = this.pivotSpring.x.value;
-    const py = this.pivotSpring.y.value + dip;
-    const pz = this.pivotSpring.z.value;
-
+    const pitchKick = this.impactPitchSpring.value;
+    const sideKick = this.impactSideSpring.value;
     const yaw = this.yawSpring.value;
-    const pitch = this.pitchSpring.value;
+    const pitch = this.pitchSpring.value + pitchKick;
     const dist = this.distSpring.value;
+
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+    const px = this.pivotSpring.x.value + rightX * sideKick;
+    const py = this.pivotSpring.y.value + dip;
+    const pz = this.pivotSpring.z.value + rightZ * sideKick;
 
     const cosPitch = Math.cos(pitch);
     const camX = px + Math.sin(yaw) * cosPitch * dist;
@@ -152,6 +174,6 @@ export class FollowCamera {
     const camZ = pz + Math.cos(yaw) * cosPitch * dist;
 
     this.camera.position.set(camX, camY, camZ);
-    this.camera.lookAt(px, py - 0.05, pz);
+    this.camera.lookAt(px, py - 0.05 + pitchKick * 0.25, pz);
   }
 }

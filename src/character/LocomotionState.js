@@ -71,6 +71,15 @@ export class LocomotionState {
     this.justVaulted = false;
     this.justMantled = false;
     this.justGrabbedWall = false;
+    this.parkourImpact = null;
+    this.landingEdgeHit = null;
+    this.edgeInfo = { weight: 0, nx: 0, nz: 0, depth: 0 };
+    this.landingRecoveryTimer = 0;
+    this.lastLandStrength = 0;
+    this.didCatchLedge = false;
+    this._vaultPlantFired = false;
+    this._mantleCatchFired = false;
+    this._mantleFootFired = false;
     this.bumpEvent = null;
     this._bumpCooldown = 0;
     this._inWallContact = false;
@@ -154,6 +163,15 @@ export class LocomotionState {
     this.justVaulted = false;
     this.justMantled = false;
     this.justGrabbedWall = false;
+    this.parkourImpact = null;
+    this.landingEdgeHit = null;
+    this.edgeInfo = { weight: 0, nx: 0, nz: 0, depth: 0 };
+    this.landingRecoveryTimer = 0;
+    this.lastLandStrength = 0;
+    this.didCatchLedge = false;
+    this._vaultPlantFired = false;
+    this._mantleCatchFired = false;
+    this._mantleFootFired = false;
     this.bumpEvent = null;
     this._bumpCooldown = 0;
     this._inWallContact = false;
@@ -206,6 +224,7 @@ export class LocomotionState {
     this.jumpBufferTimer = 0;
     this.coyoteTimer = 0;
     this.justVaulted = true;
+    this._vaultPlantFired = false;
     // Align facing smoothly straight over the obstacle
     this._slerpYaw(Math.atan2(-target.nx, -target.nz), 0.04, 0.016);
   }
@@ -228,6 +247,8 @@ export class LocomotionState {
     this.jumpBufferTimer = 0;
     this.coyoteTimer = 0;
     this.justMantled = true;
+    this._mantleCatchFired = Boolean(target.startFromClimb);
+    this._mantleFootFired = false;
   }
 
   _beginClimb(target) {
@@ -253,6 +274,15 @@ export class LocomotionState {
     this.jumpBufferTimer = 0;
     this.coyoteTimer = 0;
     this.justGrabbedWall = true;
+    this.parkourImpact = {
+      kind: 'catch',
+      strength: 0.48,
+      x: target.wallX + target.nx * 0.04,
+      y: this.position.y + 1.48,
+      z: target.wallZ + target.nz * 0.04,
+      nx: target.nx,
+      nz: target.nz,
+    };
   }
 
   _slerpYaw(targetYaw, smoothTime, dt) {
@@ -310,6 +340,20 @@ export class LocomotionState {
     this.leanPitchSpring.step(0.18 * Math.sin(rawT * Math.PI), 0.10, dt);
     this.leanRollSpring.step(0, 0.10, dt);
 
+    // Palm hits the barrier top edge cleanly -> tactile weight impulse & dust!
+    if (!this._vaultPlantFired && rawT >= 0.22) {
+      this._vaultPlantFired = true;
+      this.parkourImpact = {
+        kind: 'plant',
+        strength: 0.44,
+        x: p.ledgeX,
+        y: p.topY,
+        z: p.ledgeZ,
+        nx: p.nx,
+        nz: p.nz,
+      };
+    }
+
     if (rawT >= 1.0) {
       this.position.y = p.landY;
       this.isGrounded = true;
@@ -319,7 +363,9 @@ export class LocomotionState {
       this._parkourCooldown = 0.24;
       this.parkour = null;
       this.justLanded = true;
-      this.landImpactSpeed = 3.6;
+      this.landImpactSpeed = 5.8 + Math.min(2.2, Math.max(0, p.exitSpeed - 4.6) * 0.65);
+      this.landingRecoveryTimer = 0.16;
+      this.lastLandStrength = clamp((this.landImpactSpeed - 2.0) / 8.5, 0.2, 1.0);
     }
     this._updateWeights();
   }
@@ -340,6 +386,34 @@ export class LocomotionState {
     const hangZ = p.wallZ + p.nz * 0.42;
     const pressX = p.wallX + p.nx * 0.12;
     const pressZ = p.wallZ + p.nz * 0.12;
+
+    // Hands catch the concrete ledge hard -> camera dip, shoulder drop, and lip dust!
+    if (!this._mantleCatchFired && rawT >= 0.14) {
+      this._mantleCatchFired = true;
+      this.parkourImpact = {
+        kind: 'catch',
+        strength: 0.72,
+        x: p.ledgeX,
+        y: p.topY,
+        z: p.ledgeZ,
+        nx: p.nx,
+        nz: p.nz,
+      };
+    }
+
+    // Lead foot slaps down onto the top edge during Beat 4
+    if (!this._mantleFootFired && rawT >= 0.71) {
+      this._mantleFootFired = true;
+      this.parkourImpact = {
+        kind: 'footPlant',
+        strength: 0.38,
+        x: p.ledgeX - p.nx * 0.14,
+        y: p.topY,
+        z: p.ledgeZ - p.nz * 0.14,
+        nx: p.nx,
+        nz: p.nz,
+      };
+    }
 
     if (rawT < 0.16) {
       const k = smootherstep(rawT / 0.16);
@@ -390,7 +464,8 @@ export class LocomotionState {
       this._parkourCooldown = 0.26;
       this.parkour = null;
       this.justLanded = true;
-      this.landImpactSpeed = 1.6;
+      this.landImpactSpeed = 3.2;
+      this.lastLandStrength = 0.28;
     }
     this._updateWeights();
   }
@@ -510,12 +585,16 @@ export class LocomotionState {
     this.justVaulted = false;
     this.justMantled = false;
     this.justGrabbedWall = false;
+    this.parkourImpact = null;
+    this.landingEdgeHit = null;
+    this.didCatchLedge = false;
     this.bumpEvent = null;
 
     this._pivotCooldown = Math.max(0, this._pivotCooldown - dt);
     this._bumpCooldown = Math.max(0, this._bumpCooldown - dt);
     this._startupBoostTimer = Math.max(0, this._startupBoostTimer - dt);
     this._parkourCooldown = Math.max(0, this._parkourCooldown - dt);
+    this.landingRecoveryTimer = Math.max(0, this.landingRecoveryTimer - dt);
 
     // Handle active scripted parkour modes first!
     if (this.locoMode === 'vault') {
@@ -685,6 +764,11 @@ export class LocomotionState {
       alignScale = 0.52 + 0.48 * smoothstep(-0.88, 0.45, alignment);
     }
 
+    if (this.landingRecoveryTimer > 0) {
+      const soak = lerp(1.0, 0.72, clamp(this.landingRecoveryTimer / 0.28, 0, 1) * this.lastLandStrength);
+      alignScale *= soak;
+    }
+
     this.desiredVel.x = this.inputDir.x * sMag * targetSpeed * alignScale;
     this.desiredVel.z = this.inputDir.z * sMag * targetSpeed * alignScale;
 
@@ -816,7 +900,19 @@ export class LocomotionState {
         this.position.y <= info.height + 0.06 &&
         this.position.y >= info.height - activeStepTol;
       if ((this.position.y <= info.height && this.velocity.y <= 0) || (catchingLedge && info.height > 0.05)) {
-        this.landImpactSpeed = Math.abs(this.velocity.y);
+        const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+        const caughtEdge = Boolean(catchingLedge && info.height > 0.05);
+        this.didCatchLedge = caughtEdge;
+        // Blend vertical fall speed with horizontal drop energy so running drops feel weightier
+        this.landImpactSpeed = Math.abs(this.velocity.y) + (caughtEdge ? 1.4 : 0) + Math.max(0, horizSpeed - 4.2) * 0.22;
+        this.lastLandStrength = clamp((this.landImpactSpeed - 1.5) / 10.5, 0.18, 1.0);
+        if (this.landImpactSpeed > 5.0) {
+          this.landingRecoveryTimer = lerp(0.10, 0.28, this.lastLandStrength);
+          // Slight horizontal momentum soak on heavy drop compression (keeps tight control!)
+          const soak = 1 - this.lastLandStrength * (caughtEdge ? 0.28 : 0.16);
+          this.velocity.x *= soak;
+          this.velocity.z *= soak;
+        }
         this.position.y = info.height;
         this.velocity.y = 0;
         this.isGrounded = true;
@@ -824,6 +920,30 @@ export class LocomotionState {
         this.locoMode = mag > 0.08 ? 'cruise' : 'idle';
         this.modeTimer = 0;
       }
+    }
+
+    // Track elevated edge proximity for realistic balance recovery & safe foot placement
+    if (this.isGrounded && level && info.height > 0.18) {
+      const edge = level.getEdgeDropInfo(this.position.x, this.position.z, info.height, 0.48);
+      if (edge.nearEdge) {
+        this.edgeInfo.weight = expDamp(this.edgeInfo.weight, clamp(edge.depth / 1.2, 0.35, 1.0), 14, dt);
+        this.edgeInfo.nx = edge.nx;
+        this.edgeInfo.nz = edge.nz;
+        this.edgeInfo.depth = edge.depth;
+        if (this.justLanded) {
+          this.landingEdgeHit = {
+            strength: clamp(this.lastLandStrength * 0.8 + (this.didCatchLedge ? 0.35 : 0.15), 0.3, 1.0),
+            nx: edge.nx,
+            nz: edge.nz,
+            depth: edge.depth,
+            caughtLedge: this.didCatchLedge,
+          };
+        }
+      } else {
+        this.edgeInfo.weight = expDamp(this.edgeInfo.weight, 0, 10, dt);
+      }
+    } else {
+      this.edgeInfo.weight = expDamp(this.edgeInfo.weight, 0, 12, dt);
     }
 
     this.distanceToGround = Math.max(0, this.position.y - info.height);

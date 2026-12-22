@@ -243,6 +243,77 @@ export class LevelGeometry {
   }
 
   /**
+   * Checks whether (x, z) is perched near the edge of an elevated surface (refY).
+   * Returns { nearEdge, nx, nz, depth } where (nx, nz) points INWARD toward solid ground.
+   */
+  getEdgeDropInfo(x, z, refY = 0, probeDist = 0.46) {
+    if (refY < 0.18) {
+      return { nearEdge: false, nx: 0, nz: 0, depth: 0 };
+    }
+
+    let sumInX = 0;
+    let sumInZ = 0;
+    let maxDrop = 0;
+    let drops = 0;
+    const dirs = 8;
+
+    for (let i = 0; i < dirs; i++) {
+      const a = (i / dirs) * Math.PI * 2;
+      const dx = Math.cos(a);
+      const dz = Math.sin(a);
+      const h = this.getGroundHeightAt(x + dx * probeDist, z + dz * probeDist, refY, 0.24, 0.0);
+      const drop = refY - h;
+      if (drop > 0.22) {
+        sumInX -= dx * drop;
+        sumInZ -= dz * drop;
+        if (drop > maxDrop) maxDrop = drop;
+        drops++;
+      }
+    }
+
+    if (drops === 0) {
+      return { nearEdge: false, nx: 0, nz: 0, depth: 0 };
+    }
+
+    const len = Math.hypot(sumInX, sumInZ);
+    const nx = len > 1e-4 ? sumInX / len : 0;
+    const nz = len > 1e-4 ? sumInZ / len : 0;
+    return {
+      nearEdge: true,
+      nx,
+      nz,
+      depth: maxDrop,
+    };
+  }
+
+  /**
+   * Pulls a foot target gently inward if it would overhang past an elevated drop-off edge.
+   */
+  clampFootToLedge(footX, footZ, hipX, hipZ, refY) {
+    if (refY < 0.18) return { x: footX, z: footZ, clamped: false };
+    const footH = this.getGroundHeightAt(footX, footZ, refY, 0.24, -0.02);
+    if (refY - footH <= 0.22) {
+      return { x: footX, z: footZ, clamped: false };
+    }
+    // Binary search along segment back toward hip center to keep sole on solid surface
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 6; i++) {
+      const mid = (lo + hi) * 0.5;
+      const tx = hipX + (footX - hipX) * mid;
+      const tz = hipZ + (footZ - hipZ) * mid;
+      const th = this.getGroundHeightAt(tx, tz, refY, 0.24, -0.04);
+      if (refY - th <= 0.22) lo = mid;
+      else hi = mid;
+    }
+    return {
+      x: hipX + (footX - hipX) * Math.max(0.18, lo),
+      z: hipZ + (footZ - hipZ) * Math.max(0.18, lo),
+      clamped: true,
+    };
+  }
+
+  /**
    * Detects the nearest climbable/vaultable/mantleable obstacle face ahead of the character.
    * Returns { type: 'vault' | 'mantle' | 'climb', box, nx, nz, wallX, wallZ, topY,
    *           ledgeX, ledgeZ, landX, landZ, dist, relHeight } or null.
