@@ -16,8 +16,9 @@ export class InputManager {
     this._lastPointerX = 0;
     this._lastPointerY = 0;
 
-    // One-shot jump buffer trigger (consumed inside fixed simulation step)
+    // One-shot jump & slide triggers (consumed inside fixed simulation step)
     this._jumpPressed = false;
+    this._slidePressed = false;
 
     // One-shot callbacks for toggle/reset actions
     this._listeners = new Map();
@@ -71,9 +72,7 @@ export class InputManager {
   isWalkHeld() {
     return (
       this.keys.has('AltLeft') ||
-      this.keys.has('AltRight') ||
-      this.keys.has('ControlLeft') ||
-      this.keys.has('ControlRight')
+      this.keys.has('AltRight')
     );
   }
 
@@ -84,6 +83,12 @@ export class InputManager {
   consumeJumpPressed() {
     const v = this._jumpPressed;
     this._jumpPressed = false;
+    return v;
+  }
+
+  consumeSlidePressed() {
+    const v = this._slidePressed;
+    this._slidePressed = false;
     return v;
   }
 
@@ -119,6 +124,7 @@ export class InputManager {
 
       if (!wasDown) {
         if (e.code === 'Space') this._jumpPressed = true;
+        if (e.code === 'KeyC' || e.code === 'ControlLeft') this._slidePressed = true;
         if (e.code === 'KeyR') this._emit('reset');
         if (e.code === 'KeyP') this._emit('togglePause');
         if (e.code === 'Period') this._emit('stepFrame');
@@ -132,6 +138,7 @@ export class InputManager {
     this._onBlur = () => {
       this.keys.clear();
       this._jumpPressed = false;
+      this._slidePressed = false;
       this.isDragging = false;
       this._activePointerId = null;
     };

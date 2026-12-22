@@ -7,7 +7,7 @@ import { CharacterSystem } from './character/CharacterSystem.js';
 import { DebugVisuals } from './utils/DebugVisuals.js';
 import { DevOverlay } from './ui/DevOverlay.js';
 
-function bootstrap() {
+async function bootstrap() {
   const canvas = document.getElementById('viewport');
   const hudRoot = document.getElementById('hud-root');
 
@@ -35,8 +35,11 @@ function bootstrap() {
   const character = new CharacterSystem(gymScene.scene, gymScene.level);
   const followCam = new FollowCamera(camera);
   const input = new InputManager(canvas);
-  const debugVisuals = new DebugVisuals(gymScene.scene, character.rig);
   const overlay = new DevOverlay(hudRoot);
+
+  // Load sculpted CC0 humanoid GLB + initialize Rapier3D physics world before first frame
+  await character.init();
+  const debugVisuals = new DebugVisuals(gymScene.scene, character.rig);
 
   // Connect procedural ground-contact puffs to the pooled FootDust VFX
   character.animator.onDustEvent = (x, y, z, count, intensity, dirX, dirZ) => {
@@ -73,7 +76,8 @@ function bootstrap() {
         input.isSprintHeld(),
         input.isWalkHeld(),
         input.consumeJumpPressed(),
-        input.isJumpHeld()
+        input.isJumpHeld(),
+        input.consumeSlidePressed()
       );
 
       // Tactile camera weight on jump push-off, heavy/edge landings, parkour catches, and wall bumps
@@ -118,15 +122,18 @@ function bootstrap() {
       interpPos.y = prev.y + (pos.y - prev.y) * alpha;
       interpPos.z = prev.z + (pos.z - prev.z) * alpha;
 
-      // Shift rendered root by interpolation delta while leaving simulation state untouched
+      // During Rapier ragdoll, root stays at world origin and pelvis is driven directly by physics
+      const isRagdoll = loco.locoMode === 'ragdoll';
       const rootPos = character.rig.root.position;
       const origX = rootPos.x;
       const origY = rootPos.y;
       const origZ = rootPos.z;
-      rootPos.set(origX + (interpPos.x - pos.x), origY + (interpPos.y - pos.y), origZ + (interpPos.z - pos.z));
+      if (!isRagdoll) {
+        rootPos.set(origX + (interpPos.x - pos.x), origY + (interpPos.y - pos.y), origZ + (interpPos.z - pos.z));
+      }
 
-      followCam.update(rawDt, interpPos, vel, yaw, deltas, input.isDragging, gymScene.level, loco);
-      gymScene.followTarget(interpPos);
+      followCam.update(rawDt, isRagdoll ? pos : interpPos, vel, yaw, deltas, input.isDragging, gymScene.level, loco);
+      gymScene.followTarget(isRagdoll ? pos : interpPos);
       debugVisuals.update(character);
 
       if (loco.speed > 0.25 || !loco.isGrounded) {
@@ -134,7 +141,9 @@ function bootstrap() {
       }
 
       renderer.render(gymScene.scene, camera);
-      rootPos.set(origX, origY, origZ);
+      if (!isRagdoll) {
+        rootPos.set(origX, origY, origZ);
+      }
     },
   });
 

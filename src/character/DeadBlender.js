@@ -62,7 +62,7 @@ export class SkeletonDeadBlender {
     this.bones = [];
     this.hipIndex = -1;
     for (const [name, bone] of Object.entries(bonesDict)) {
-      if (name === 'hips') this.hipIndex = this.bones.length;
+      if (name === 'hips' || name === 'pelvis') this.hipIndex = this.bones.length;
       this.bones.push(bone);
     }
 

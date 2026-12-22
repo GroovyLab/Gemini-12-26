@@ -1,29 +1,35 @@
-import { MannequinRig } from './MannequinRig.js';
+import { HumanAnimator } from './HumanAnimator.js';
 import { LocomotionState } from './LocomotionState.js';
-import { GaitAnimator } from './GaitAnimator.js';
 
 /**
- * Unified facade tying together the rigged mannequin mesh,
- * velocity/jump locomotion controller, and biomechanics IK animator.
+ * Unified facade tying together the CC0 Quaternius skinned humanoid mannequin,
+ * Holden Smooth Movement locomotion controller, Dead Blending, Rapier3D ragdoll,
+ * and analytical two-bone IK grounding.
  */
 export class CharacterSystem {
   constructor(scene, level = null) {
-    this.rig = new MannequinRig();
+    this.animator = new HumanAnimator();
+    this.rig = this.animator;
     this.locomotion = new LocomotionState();
-    this.animator = new GaitAnimator(this.rig);
     this.level = level;
 
-    scene.add(this.rig.root);
+    scene.add(this.animator.root);
+  }
+
+  async init() {
+    await this.animator.load(this.level);
     this.reset();
   }
 
   reset() {
     this.locomotion.reset();
     this.animator.reset(0, 0, 0, 0);
-    this.animator.update(1 / 120, this.locomotion, this.level);
+    if (this.animator.ready) {
+      this.animator.update(1 / 120, this.locomotion, this.level);
+    }
   }
 
-  step(dt, moveInput, camForward, camRight, isSprintHeld, isWalkHeld, jumpPressed, isJumpHeld) {
+  step(dt, moveInput, camForward, camRight, isSprintHeld, isWalkHeld, jumpPressed, isJumpHeld, slidePressed = false) {
     this.locomotion.step(
       dt,
       moveInput,
@@ -33,7 +39,8 @@ export class CharacterSystem {
       isWalkHeld,
       jumpPressed,
       isJumpHeld,
-      this.level
+      this.level,
+      slidePressed
     );
     this.animator.update(dt, this.locomotion, this.level);
   }
